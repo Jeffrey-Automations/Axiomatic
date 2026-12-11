@@ -243,6 +243,14 @@ _DEFAULT_BOT_CONFIG: dict = {
     # revokes it 5 minutes after the sleep timeout. Enabled by default; false =
     # back to the old behaviour where the bot holds nothing.
     "keep_bot_awake": True,
+    # Keep only the last N days of log lines. Both launchers prune their own log
+    # at start and then hourly while running (`_supervisor.prune_log_by_age` /
+    # `RetainedLog`); the bot process that supervises the batch prunes the batch
+    # logs nobody is holding open. Fractions are allowed (0.5 = half a day);
+    # 0 = disabled, leaving only the size caps. The launchers read it **at
+    # start**, so restart the corresponding process to apply a change; the bot
+    # re-reads it every round.
+    "log_retention_days": 7.0,
     # Backend for the `@bot Dorossi` command. "claude_code" shells out to the
     # local Claude Code CLI (`claude -p`) so it rides the host login's plan
     # (e.g. a Pro/Max subscription) instead of metered API billing; "api"
@@ -937,6 +945,9 @@ _COERCERS: dict = {
     "alert_user_id": (_coerce_int, {"min_value": 0}),
     "min_free_disk_gb": (_coerce_nonneg_num, {}),
     "keep_bot_awake": (_coerce_bool, {}),
+    # 0 = disabled (allows 0, same coercer as min_free_disk_gb; `True` falls back
+    # to the default).
+    "log_retention_days": (_coerce_nonneg_num, {}),
     "dorossi_backend": (_coerce_dorossi_backend, {}),
     "dorossi_cc_tools": (_coerce_dorossi_cc_tools, {}),
     "dorossi_cc_hard_limit_off_sec": (

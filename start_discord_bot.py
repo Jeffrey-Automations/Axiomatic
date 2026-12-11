@@ -40,11 +40,15 @@ import time
 from pathlib import Path
 
 from axiomatic import _platform_runtime
+from axiomatic._bot_config import load_bot_config
 from axiomatic._supervisor import (
+    RetainedLog,
     acquire_single_instance_lock,
     apply_generation_selection,
     child_exit_is_fatal,
+    log_retention_sec,
     other_launcher_pids,
+    prune_log_by_age,
     restart_backoff,
     say,
     stream_child,
@@ -83,6 +87,11 @@ LOCK_FILE = _platform_runtime.platform_file(
 # 重生」那條接縫，清掉就等於把要查的東西丟了。
 # **逐平台一份。** 兩個平台寫同一份記錄檔的話，`trim_log` 的尾段保留會把另一個
 # 平台的崩潰原因一起裁掉，而那正是這個檔存在的理由。
+#
+# 另外依時間只留最近 `log_retention_days` 天：啟動時清一次，執行中由 `RetainedLog`
+# 每小時清一次。這支啟動器一活就是幾個月，只在啟動時修剪的話幾個月前的行都還在。
+# 這是本檔**唯一**讀 `bot_config.json` 的地方——退避秒數照舊寫死（見下面
+# `RESTART_DELAY_*`）。逐平台各一份記錄檔，所以每個平台的監督者只清自己那一份。
 BOT_LOG = _platform_runtime.platform_file(
     REPO_ROOT / "discord_bot.log", platform=PLATFORM)
 LOG_MAX_BYTES = 8 * 1024 * 1024     # 超過就修剪
@@ -139,9 +148,11 @@ def main(argv: list[str] | None = None) -> int:
     # 這個平台的狀態目錄。鎖檔與記錄檔都住在裡面，所以要在碰它們之前建好。
     # 放在 `main()` 而不是模組層：import 一個啟動器不該在版本庫裡建目錄。
     _platform_runtime.ensure_state_dir(PLATFORM)
+    retention_sec = log_retention_sec(load_bot_config()["log_retention_days"])
+    prune_log_by_age(BOT_LOG, max_age_sec=retention_sec)
     trim_log(BOT_LOG, max_bytes=LOG_MAX_BYTES, keep_bytes=LOG_KEEP_BYTES)
     try:
-        log = BOT_LOG.open("a", encoding="utf-8", buffering=1)
+        log = RetainedLog(BOT_LOG, max_age_sec=retention_sec)
     except OSError as error:
         # 落不了地就照舊只印主控台——監督者不能因為記錄檔而不啟動。
         print(f"supervisor: cannot open log ({error!r}); console only",

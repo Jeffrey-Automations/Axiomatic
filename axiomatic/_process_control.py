@@ -560,10 +560,13 @@ def cmdline_runs_script(cmdline, targets) -> str | None:
 # 用 AST 算出真正的閉包、兩個方向對帳。**要改這張表，先讓那支測試同意。**
 STALE_COMPONENTS = {
     'supervisor': ('start_discord_bot.py', (
+        'axiomatic/_bot_config.py',
         'axiomatic/_platform_runtime.py',
         'axiomatic/_process_control.py',
         'axiomatic/_process_job.py',
         'axiomatic/_supervisor.py',
+        'axiomatic/_warn_dedup.py',
+        'axiomatic/_webrunner_location.py',
         'start_discord_bot.py',
     )),
     'bot': ('discord_bot.py', (

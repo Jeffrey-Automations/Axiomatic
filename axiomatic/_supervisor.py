@@ -8,6 +8,7 @@ running?").
 The landing of child-process output (`stream_child` / `trim_log` / `say` as a
 set) lives here too: both launchers must tee the child's stdout+stderr to the
 console and the log file at once, and there should be only one implementation.
+Age-based log pruning (`prune_log_by_age` / `RetainedLog`) belongs to the same set.
 
 「這一次叫醒用哪一套生成設定」的交棒（`write_generation_selection` /
 `apply_generation_selection` 一組，檔案最後一節）也在這裡：`wake_autostart.py` 寫、
@@ -15,6 +16,7 @@ console and the log file at once, and there should be only one implementation.
 """
 from __future__ import annotations
 
+import datetime
 import errno
 import json
 import math
@@ -449,6 +451,272 @@ def trim_log(path, *, max_bytes: int, keep_bytes: int) -> None:
         print(f"trim_log({path.name}) failed: {error!r}", file=sys.stderr)
 
 
+# ---- 依時間清記錄檔（`log_retention_days`）------------------------------------
+# `trim_log` 只看**大小**，而且只在啟動器**啟動時**跑。啟動器一活就是幾個月，所以
+# 記錄檔可以留著好幾個月前的行——大小上限從來沒碰到，也就從來沒清。
+# 這一組補上「只留最近 N 天」（`bot_config.json` 的 `log_retention_days`，0＝關閉）：
+# 啟動時清一次（`prune_log_by_age`），執行中由 `RetainedLog` 每小時再清一次。大小上限
+# 照留，兩者互補：時間管「留多久」，大小管「一天噴太多」。
+#
+# **就地覆寫，不是原子寫入**，理由與 `trim_log` 完全相同：這些檔案同時被別的行程以附加
+# 模式握著，`os.replace` 在 Windows 上會被拒絕，而且拒絕之後就是**永遠不再清**、完全
+# 無聲。就地覆寫之後，以附加模式開檔的寫入端（本模組的 `RetainedLog`、函式庫自己的
+# logger）下一筆會落在**新的**檔尾——CRT 的附加模式在每次寫入前都先移到檔尾。
+# **不適用**於以繼承來的 handle 直接寫的檔（例如被當成子行程 stdout 交出去的檔）：那種
+# handle 沒有附加語意，從外面截短之後它照舊寫在原本的位置，中間留下一整段 NUL。
+
+SECONDS_PER_DAY = 86400.0
+# 執行中多久清一次。清一次要讀整個檔（上限 8 MB），一小時一次幾乎沒有成本；更密只是
+# 讓寫入端多等幾毫秒，更疏則「保留 7 天」實際上變成「保留 7 天又幾小時」。
+LOG_PRUNE_INTERVAL_SEC = 3600.0
+# 沒有年份的 `[MM-DD HH:MM:SS]` 推回來比「現在」晚這麼多以上，就當成去年的（12 月寫的
+# 行在 1 月讀到）。留一天是給時鐘被往回撥的情況：剛寫的行不該被判成一年前。
+_YEARLESS_FUTURE_SLACK_SEC = SECONDS_PER_DAY
+# 時間戳一定在行首，只看這麼多位元組就夠，不必解整行。
+_TS_PROBE_BYTES = 64
+# 這幾個記錄檔裡會出現的三種行首時間戳：
+#   `[06-10 14:19:03] …`          本模組 `log_write`（沒有年份）
+#   `[1796827602.590][INFO]: …`   瀏覽器驅動程式（epoch 秒）
+#   `2026-05-20 21:23:25,436 | …` 函式庫的 logger（含年份，本地時間）
+_TS_YEARLESS = re.compile(rb"\[(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\]")
+_TS_EPOCH = re.compile(rb"\[(\d{10}(?:\.\d+)?)\]")
+_TS_ISO = re.compile(rb"\[?(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
+
+
+_FLOAT_MAX = sys.float_info.max
+
+
+def _is_finite_number(value) -> bool:
+    """有限的 int／float，而且不是 `bool`。與 `_bot_config._is_finite_number` 同一條
+    規則；這裡刻意不 import 它——本模組只靠標準函式庫，而 `_bot_config` 會把整個設定
+    載入器拉進批次的 import 閉包。超大的 int 用**比較**擋，不呼叫 `float()`／
+    `math.isfinite()`（那兩個對 `10**400` 會丟 `OverflowError`）。"""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return -_FLOAT_MAX <= value <= _FLOAT_MAX
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def log_retention_sec(days) -> float:
+    """設定裡的保留天數 → 秒。0、負數、不是有限數字、`True`／`False` → 0.0（＝不清）。
+
+    `bool` 要排掉：它是 `int` 的子類，`True` 會變成「保留一天」。
+    """
+    if not _is_finite_number(days) or days <= 0:
+        return 0.0
+    seconds = float(days) * SECONDS_PER_DAY
+    return seconds if math.isfinite(seconds) else 0.0
+
+
+def _retention_enabled(max_age_sec) -> bool:
+    """保留期是不是一個能用的正數。`None`、`bool`、NaN、無限大、0、負數都是「關閉」。
+
+    NaN 特別要擋：NaN 的切點跟什麼比都是 False，會被讀成「全部都舊」而把整個檔清空。
+    """
+    return _is_finite_number(max_age_sec) and max_age_sec > 0
+
+
+def _local_epoch(year: int, month: int, day: int, hour: int, minute: int,
+                 second: int) -> float | None:
+    """本地時間的各欄 → epoch 秒；不是一個存在的時刻（2 月 30 日、閏秒）回 None。"""
+    try:
+        return datetime.datetime(year, month, day, hour, minute,
+                                 second).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def log_line_epoch(line: bytes, *, now: float) -> float | None:
+    """一行記錄**行首**的時間戳 → epoch 秒；沒有認得的時間戳回 None。
+
+    沒有年份的 `[MM-DD HH:MM:SS]` 以 `now` 那一年推：推出來比 `now` 晚超過一天的，屬於
+    前一年。所以 1 月 2 日讀到的 `[12-31 …]` 是去年的 12 月 31 日，而不是一年後。
+    2 月 29 日在平年推不出來時也會落到前一年——前一年是閏年時那正是正確答案。
+    **推不回超過一年前的行**：一年又兩天前的行看起來就像兩天前。檔案每小時清一次，
+    實際上不會留著一年前的行，所以不值得為它把前綴改成帶年份（那要改所有讀這個檔的地方）。
+    """
+    head = line[:_TS_PROBE_BYTES]
+    match = _TS_YEARLESS.match(head)
+    if match:
+        month, day, hour, minute, second = (int(g) for g in match.groups())
+        year = time.localtime(now).tm_year
+        stamp = _local_epoch(year, month, day, hour, minute, second)
+        if stamp is None or stamp > now + _YEARLESS_FUTURE_SLACK_SEC:
+            stamp = _local_epoch(year - 1, month, day, hour, minute, second)
+        return stamp
+    match = _TS_EPOCH.match(head)
+    if match:
+        return float(match.group(1))
+    match = _TS_ISO.match(head)
+    if match:
+        return _local_epoch(*(int(g) for g in match.groups()))
+    return None
+
+
+def _age_cut(data: bytes, *, cutoff: float, now: float, mtime: float) -> int:
+    """要從檔頭丟掉幾個位元組（一定落在整行邊界）。
+
+    丟的是**開頭那一段**比 `cutoff` 舊的行；從第一行時間戳 ≥ `cutoff` 的行開始全部留下。
+    沒有時間戳的行（traceback、續行、啟動橫幅）跟著它**前面**那一行有時間戳的走。
+    檔案開頭、還沒出現任何時間戳之前的那幾行年紀不明：後面第一個時間戳是舊的，它們只會
+    更舊，一起丟；後面第一個時間戳就是新的，它們可能也是新的，留下。
+
+    整個檔一個時間戳都沒有：看修改時間，比 `cutoff` 舊就整檔清空，否則不動。
+    有時間戳但全部都舊、而修改時間是新的（最後那段沒時間戳的行是最近寫的）：留下最後
+    一行有時間戳的行以及它後面全部——寧可多留一段，也不刪掉剛寫的東西。
+    """
+    pos, size = 0, len(data)
+    last_old = -1
+    while pos < size:
+        newline = data.find(b"\n", pos)
+        end = size if newline < 0 else newline + 1
+        stamp = log_line_epoch(data[pos:min(end, pos + _TS_PROBE_BYTES)],
+                               now=now)
+        if stamp is not None:
+            if stamp >= cutoff:
+                return pos if last_old >= 0 else 0
+            last_old = pos
+        pos = end
+    if mtime >= cutoff:
+        return max(last_old, 0)
+    return size
+
+
+def _warn_quietly(message: str) -> None:
+    """往 stderr 說一聲；stderr 本身壞了也不丟例外（這可能跑在抽水執行緒上）。"""
+    try:
+        print(message, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
+def prune_log_by_age(path, *, max_age_sec: float,
+                     now: float | None = None) -> int:
+    """丟掉 `path` 開頭比 `now - max_age_sec` 舊的行，回傳丟掉的位元組數。
+
+    判定規則見 `_age_cut`。`max_age_sec <= 0`＝功能關閉，回 0、不碰檔案；沒事可做也回
+    0 而且**不寫檔**（修改時間不變）。Best-effort：檔案不存在、讀不到、寫不進去一律回 0，
+    **永不 raise**——監督者不能因為記錄檔而死，而這支會在抽水執行緒上被呼叫。
+
+    以二進位讀、切在整行的位元組邊界、只為了比對時間戳才看行首，所以檔案裡有任何怪
+    位元組都不影響。**就地覆寫**（同一個 handle：讀 → 移到切點再讀一次 → 從頭寫回 →
+    截短），不是 `os.replace`，理由見本節開頭。第二次讀是為了把「第一次讀之後別的行程
+    附加進來的行」一起帶走；剩下的空窗只有寫回到截短之間那幾毫秒，在那一瞬間由**別的
+    行程**附加的行會遺失。本行程自己的寫入由 `RetainedLog` 的鎖擋在外面。
+    """
+    if not _retention_enabled(max_age_sec):
+        return 0
+    if now is None:
+        now = time.time()
+    cutoff = now - max_age_sec
+    try:
+        with open(path, "r+b") as handle:
+            mtime = os.fstat(handle.fileno()).st_mtime
+            data = handle.read()
+            cut = _age_cut(data, cutoff=cutoff, now=now, mtime=mtime)
+            if cut <= 0:
+                return 0
+            handle.seek(cut)
+            rest = handle.read()
+            handle.seek(0)
+            handle.write(rest)
+            handle.truncate()
+        return cut
+    except FileNotFoundError:
+        return 0
+    except OSError as error:
+        _warn_quietly(f"prune_log_by_age({Path(path).name}) failed: {error!r}")
+        return 0
+
+
+class RetainedLog:
+    """啟動器的記錄檔：以附加模式寫，並且每 `interval_sec` 依時間清一次舊行。
+
+    為什麼掛在寫入路徑上：兩支啟動器的主執行緒一輩子都停在 `proc.wait()` 裡，真正會
+    持續動的只有抽水執行緒——而它每一行都經過 `log_write` → 這裡的 `write`。所以「每
+    小時」是用**單調時鐘**在寫入時節流出來的，不需要另起一條執行緒。子行程整整幾小時
+    一行都沒寫的話就不清，下一行寫進來時補清；那段時間本來也沒有東西在長。
+
+    鎖：抽水執行緒與主執行緒（`say`）會同時寫，清的時候要讀 → 改寫整個檔，中間有任何
+    一筆本行程的寫入都會被覆蓋掉，所以寫入與清理共用同一把鎖。
+
+    **清理絕不讓寫入失敗**：這個物件在抽水執行緒上，而抽水執行緒只要丟出 `OSError`／
+    `ValueError` 以外的東西就會整條停掉，子行程接著塞滿管線卡死（`echo_line` 那一節）。
+    """
+
+    __slots__ = ("path", "_handle", "_lock", "_max_age_sec", "_interval_sec",
+                 "_clock", "_wall_clock", "_next_prune")
+
+    def __init__(self, path, *, max_age_sec: float,
+                 interval_sec: float = LOG_PRUNE_INTERVAL_SEC,
+                 clock=None, wall_clock=None):
+        self.path = Path(path)
+        # 不能用的值在這裡就收成 0（＝關閉），`write` 裡才不會對 `None` 比大小而丟例外。
+        self._max_age_sec = (max_age_sec if _retention_enabled(max_age_sec)
+                             else 0.0)
+        self._interval_sec = interval_sec
+        # 預設在**呼叫時**解析，不寫成預設引數：預設引數在 def 當下就綁死了，測試換掉
+        # `time.monotonic` 也換不到它。
+        self._clock = clock or time.monotonic
+        self._wall_clock = wall_clock or time.time
+        self._lock = threading.Lock()
+        # 開不起來就讓 OSError 往上走——呼叫端原本就有「開不起來就只印主控台」那條路。
+        self._handle = self.path.open("a", encoding="utf-8", buffering=1)
+        # 啟動時呼叫端已經清過一次，第一次執行中的清理排在一個間隔之後。
+        self._next_prune = self._clock() + interval_sec
+
+    @property
+    def closed(self) -> bool:
+        return self._handle.closed
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            self._maybe_prune_locked()
+            return self._handle.write(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._handle.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._handle.close()
+
+    def prune_now(self) -> int:
+        """立刻清一次（不看節流），回傳丟掉的位元組數。"""
+        with self._lock:
+            return self._prune_locked()
+
+    def _maybe_prune_locked(self) -> None:
+        if self._max_age_sec <= 0:
+            return
+        try:
+            due = self._clock() >= self._next_prune
+        except Exception as error:  # pylint: disable=broad-except
+            # 時鐘本身壞了：寧可不清，也不能讓這一行寫不進去。
+            _warn_quietly(f"RetainedLog({self.path.name}) clock failed: {error!r}")
+            return
+        if due:
+            self._prune_locked()
+
+    def _prune_locked(self) -> int:
+        try:
+            self._next_prune = self._clock() + self._interval_sec
+            if self._handle.closed:
+                return 0
+            self._handle.flush()     # 自己緩衝著的那半行先落地，才不會被切掉或錯位
+            return prune_log_by_age(self.path, max_age_sec=self._max_age_sec,
+                                    now=self._wall_clock())
+        except Exception as error:  # pylint: disable=broad-except
+            # `prune_log_by_age` 本身不丟例外；這一層兜的是它以外的意外（時鐘、
+            # flush）。往上丟會讓抽水執行緒停掉，那比「這一小時沒清」糟太多。
+            _warn_quietly(f"RetainedLog({self.path.name}) prune failed: {error!r}")
+            return 0
+
+
 def echo_line(line: str) -> None:
     """Write one line from the child back to the launcher's own console. **Under
     no circumstances may it throw an exception outward.**
@@ -670,21 +938,36 @@ def stream_child(cmd: list[str], log, *, cwd: str, on_spawn=None,
                 pass
 
 
-def start_log_pump(stream, path):
-    """把子行程管線轉存到獨立附加 handle，避免覆寫同檔的函式庫紀錄。"""
+def start_log_pump(stream, path, *, max_age_sec: float = 0.0):
+    """把子行程管線轉存到獨立附加 handle，避免覆寫同檔的函式庫紀錄。
+
+    `max_age_sec` 是正數時改用 `RetainedLog` 開檔：抽水執行緒在寫入路徑上每小時依時間
+    清一次舊行。清理與本執行緒自己的寫入共用 `RetainedLog` 的鎖，所以不會吃掉這一側
+    正在寫的行；同一個檔還有批次行程的函式庫 logger 以附加模式在寫，那一側只剩
+    `prune_log_by_age` 寫明的幾毫秒空窗。
+    """
     if stream is None:
         return None
 
     def pump():
+        log = None
         try:
-            with open(path, "a", encoding="utf-8", buffering=1) as log:
-                for line in stream:
-                    if isinstance(line, bytes):
-                        line = line.decode("utf-8", errors="replace")
-                    log.write(line)
+            if _retention_enabled(max_age_sec):
+                log = RetainedLog(path, max_age_sec=max_age_sec)
+            else:
+                log = open(path, "a", encoding="utf-8", buffering=1)  # pylint: disable=consider-using-with
+            for line in stream:
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", errors="replace")
+                log.write(line)
         except (OSError, ValueError) as error:
             print(f"log pump failed: {type(error).__name__}", file=sys.stderr)
         finally:
+            if log is not None:
+                try:
+                    log.close()
+                except (OSError, ValueError):
+                    pass
             stream.close()
 
     thread = threading.Thread(target=pump, name="batch-log-pump", daemon=True)

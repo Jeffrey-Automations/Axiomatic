@@ -87,10 +87,13 @@ from axiomatic._bot_config import load_bot_config
 from axiomatic._run_progress import atomic_write_text
 from axiomatic._supervisor import (
     RC_ZERO_PROGRESS,
+    RetainedLog,
     webrunner_exit_made_no_progress,
     acquire_single_instance_lock,
     apply_generation_selection,
+    log_retention_sec,
     other_launcher_pids,
+    prune_log_by_age,
     restart_backoff,
     say,
     stream_child,
@@ -116,6 +119,11 @@ SCRIPTS = {
 # 差別：bot 每次 spawn 都把這個檔**清空**（一次 `/run` 一份），啟動器則是
 # **附加**——會炸掉的正是「崩潰 → 重生」那條接縫，清掉就等於把要查的東西丟了。
 # growth 由 `_trim_log` 以尾段保留法封頂。
+#
+# 另外依時間只留最近 `bot_config.json` 的 `log_retention_days` 天：啟動時清一次，執行中
+# 由 `RetainedLog` 每小時清一次。子行程活著時清也安全：函式庫的 logger 以附加模式自己
+# 開這個檔，子行程的 stdout 是管線不是這個檔，所以兩個寫入端都會在下一筆跳到新的檔尾
+# （`_supervisor` 那一節）。
 WEBRUNNER_LOG = REPO_ROOT / "webrunner.log"
 LOG_MAX_BYTES = 8 * 1024 * 1024     # 超過就修剪
 LOG_KEEP_BYTES = 4 * 1024 * 1024    # 修剪後保留的尾段
@@ -277,7 +285,8 @@ def main() -> int:
         print(f"missing {script}", file=sys.stderr)
         return 1
 
-    sup = load_bot_config()["webrunner_supervisor"]
+    bot_config = load_bot_config()
+    sup = bot_config["webrunner_supervisor"]
     backoff_min = float(sup["respawn_backoff_min_sec"])
     backoff_max = float(sup["respawn_backoff_max_sec"])
     healthy_sec = float(sup["healthy_threshold_sec"])
@@ -303,10 +312,12 @@ def main() -> int:
     cmd = python_command() + ["-u", str(script)]
     # 附加模式：跨「崩潰 → 重生」與跨啟動器重啟都要留得住，那正是要查的接縫。
     # 開檔前先修剪，所以封頂發生在每次啟動，不會在長時間執行中途搬檔。
+    retention_sec = log_retention_sec(bot_config["log_retention_days"])
+    prune_log_by_age(WEBRUNNER_LOG, max_age_sec=retention_sec)
     trim_log(WEBRUNNER_LOG, max_bytes=LOG_MAX_BYTES,
              keep_bytes=LOG_KEEP_BYTES)
     try:
-        log = WEBRUNNER_LOG.open("a", encoding="utf-8", buffering=1)
+        log = RetainedLog(WEBRUNNER_LOG, max_age_sec=retention_sec)
     except OSError as error:
         # 記錄檔開不起來不該擋住整批產圖——降級成「只有主控台」，照舊往下跑。
         print(f"supervisor: cannot open log ({error!r}); console only",

@@ -1272,6 +1272,7 @@ def test_a_missing_target_script_stops_the_launcher_before_anything_else(
         raise _Reached
 
     hooks = [h for h in ("_supervise", "stream_child", "trim_log",
+                         "prune_log_by_age", "RetainedLog",
                          "acquire_single_instance_lock", "load_bot_config")
              if hasattr(module, h)]
     assert "acquire_single_instance_lock" in hooks, hooks
@@ -4449,8 +4450,8 @@ def test_bot_spawn_preserves_library_lines_between_stdout_lines(tmp_path, monkey
     monkeypatch.setattr(bot, "_rotate_ndjson_tail", lambda path: None)
     monkeypatch.setattr(bot, "_save_pid", lambda pid: None)
     pumps = []
-    def pump(stream, path):
-        thread = supervisor.start_log_pump(stream, path)
+    def pump(stream, path, **kwargs):
+        thread = supervisor.start_log_pump(stream, path, **kwargs)
         pumps.append(thread)
         return thread
     monkeypatch.setattr(bot, "start_log_pump", pump)
@@ -4468,6 +4469,488 @@ def test_bot_spawn_preserves_library_lines_between_stdout_lines(tmp_path, monkey
             bot._webrunner_proc.wait(timeout=5)
         if bot._webrunner_log_handle is not None:
             bot._webrunner_log_handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Age-based log pruning (`prune_log_by_age` / `RetainedLog`, `log_retention_days`)
+#
+# `trim_log` only looks at size and only runs at start; a launcher stays up for
+# months, so its log kept lines from months ago. Every timestamp here is derived
+# from `now` (never from today's date), so the tests do not depend on the day
+# they run.
+# ---------------------------------------------------------------------------
+
+_DAY = 86400.0
+
+
+def _yearless(epoch: float) -> str:
+    """The yearless prefix `log_write` writes."""
+    return time.strftime("[%m-%d %H:%M:%S]", time.localtime(epoch))
+
+
+def _local(year, month, day, hour=0, minute=0, second=0) -> float:
+    import datetime
+    return datetime.datetime(year, month, day, hour, minute, second).timestamp()
+
+
+def test_a_yearless_stamp_takes_the_year_of_now():
+    import _supervisor as sup
+    now = _local(2027, 6, 15, 12)
+    got = sup.log_line_epoch(b"[06-10 08:30:00] x\n", now=now)
+    assert got == _local(2027, 6, 10, 8, 30)
+
+
+def test_a_yearless_stamp_wraps_back_across_new_year():
+    """`[12-31 ...]` read on January 2nd is **last** year's December 31st, not the
+    end of this year.
+
+    Read as this year it would be in the future, always newer than the cutoff, so
+    the head of the file could never be pruned -- every January would go a whole
+    week without pruning."""
+    import _supervisor as sup
+    now = _local(2027, 1, 2, 10)
+    got = sup.log_line_epoch(b"[12-31 23:00:00] x\n", now=now)
+    assert got == _local(2026, 12, 31, 23)
+
+
+def test_a_yearless_stamp_slightly_ahead_of_now_stays_in_this_year():
+    """The clock was set back a little: a line just written looks a few hours
+    ahead of now, and must not be read as a year old (which would prune it)."""
+    import _supervisor as sup
+    now = _local(2027, 1, 2, 23, 0)
+    got = sup.log_line_epoch(b"[01-03 01:00:00] x\n", now=now)
+    assert got == _local(2027, 1, 3, 1)
+
+
+def test_feb_29_falls_back_to_the_leap_year_before():
+    import _supervisor as sup
+    now = _local(2029, 3, 1, 12)              # 2029 is not a leap year, 2028 is
+    got = sup.log_line_epoch(b"[02-29 06:00:00] x\n", now=now)
+    assert got == _local(2028, 2, 29, 6)
+
+
+def test_epoch_and_iso_stamps_are_read():
+    import _supervisor as sup
+    now = 1_800_000_000.0
+    assert sup.log_line_epoch(b"[1796827602.590][INFO]: Starting\n",
+                              now=now) == 1796827602.590
+    assert sup.log_line_epoch(b"2026-05-20 21:23:25,436 | lib | INFO | x\n",
+                              now=now) == _local(2026, 5, 20, 21, 23, 25)
+    assert sup.log_line_epoch(b"[2026-04-07 19:05:22] [INFO    ] x\n",
+                              now=now) == _local(2026, 4, 7, 19, 5, 22)
+    # Lines without a stamp: traceback, banner, indented continuation, a stamp
+    # that only appears mid-line.
+    for line in (b"Traceback (most recent call last):\n", b"  [1] prompt='a'\n",
+                 b"===== banner =====\n", b"note [06-10 08:30:00]\n", b"\n"):
+        assert sup.log_line_epoch(line, now=now) is None, line
+
+
+def _write_lines(path, lines, *, mtime=None):
+    data = "".join(line + "\n" for line in lines).encode("utf-8")
+    path.write_bytes(data)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return data
+
+
+def test_old_lines_go_with_their_continuation_and_recent_ones_stay(tmp_path):
+    """The cut lands on the first stamp that is recent enough; a line without a
+    stamp follows the stamped line before it.
+
+    Both directions are measured together: the old line leaves with its traceback,
+    the recent one stays with its traceback -- measuring only one side would let
+    "delete everything" or "keep everything" pass."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "bot.log"
+    _write_lines(path, [
+        f"{_yearless(now - 10 * _DAY)} old crash",
+        "Traceback (most recent call last):",
+        "  ValueError: old",
+        f"{_yearless(now - 8 * _DAY)} old again",
+        f"{_yearless(now - 2 * _DAY)} recent crash",
+        "Traceback (most recent call last):",
+        "  ValueError: recent",
+        f"{_yearless(now - 60)} newest",
+    ])
+    before = path.stat().st_size
+    removed = sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now)
+    text = path.read_text(encoding="utf-8")
+    assert text.splitlines() == [
+        f"{_yearless(now - 2 * _DAY)} recent crash",
+        "Traceback (most recent call last):",
+        "  ValueError: recent",
+        f"{_yearless(now - 60)} newest",
+    ]
+    assert removed == before - path.stat().st_size > 0
+
+
+def test_the_cut_is_exact_at_the_retention_boundary(tmp_path):
+    """One minute either side of the cutoff: the line just inside the retention
+    must stay (this kills the "delete everything" mutant)."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "b.log"
+    _write_lines(path, [
+        f"{_yearless(now - 7 * _DAY - 60)} just outside",
+        f"{_yearless(now - 7 * _DAY + 60)} just inside",
+    ])
+    sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now)
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        f"{_yearless(now - 7 * _DAY + 60)} just inside"]
+
+
+def test_nothing_to_do_leaves_the_file_untouched(tmp_path):
+    """Everything is recent: returns 0 and **does not write** (mtime unchanged)."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "b.log"
+    data = _write_lines(path, [f"{_yearless(now - 3 * _DAY)} a", "  cont",
+                               f"{_yearless(now - 60)} b"],
+                        mtime=now - 3600)
+    assert sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now) == 0
+    assert path.read_bytes() == data
+    assert path.stat().st_mtime == pytest.approx(now - 3600, abs=0.01)
+
+
+def test_a_leading_banner_before_a_recent_stamp_is_kept(tmp_path):
+    """Lines at the head of the file before any stamp are of unknown age: if the
+    first stamp after them is recent, they may be recent too.
+
+    A `webrunner.log` written by a bot-started batch looks exactly like this
+    (banner, queue listing, then the library's stamped lines). Pruning them would
+    delete what was just written."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "w.log"
+    data = _write_lines(path, ["===== banner =====", "todo quadruples: 3",
+                               time.strftime("%Y-%m-%d %H:%M:%S",
+                                             time.localtime(now - 60))
+                               + ",123 | lib | INFO | x"])
+    assert sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now) == 0
+    assert path.read_bytes() == data
+
+
+def test_a_leading_banner_before_an_old_stamp_goes_with_it(tmp_path):
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "w.log"
+    _write_lines(path, ["===== banner =====",
+                        f"[{now - 9 * _DAY:.3f}][INFO]: old",
+                        f"[{now - 60:.3f}][INFO]: new"])
+    sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now)
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        f"[{now - 60:.3f}][INFO]: new"]
+
+
+def test_a_file_without_stamps_falls_back_to_its_mtime(tmp_path):
+    """No stamp anywhere: an old mtime empties the file; a recent one leaves every
+    byte alone."""
+    import _supervisor as sup
+    now = time.time()
+    stale = tmp_path / "stale.log"
+    _write_lines(stale, ["no stamp", "at all"], mtime=now - 9 * _DAY)
+    size = stale.stat().st_size
+    assert sup.prune_log_by_age(stale, max_age_sec=7 * _DAY, now=now) == size
+    assert stale.read_bytes() == b""
+
+    fresh = tmp_path / "fresh.log"
+    data = _write_lines(fresh, ["no stamp", "at all"], mtime=now - 60)
+    assert sup.prune_log_by_age(fresh, max_age_sec=7 * _DAY, now=now) == 0
+    assert fresh.read_bytes() == data
+
+
+def test_all_stamps_old_but_recently_written_keeps_the_trailing_lines(tmp_path):
+    """Every stamp is old but the file was just written: the trailing unstamped
+    lines are recent and must not be deleted."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "w.log"
+    _write_lines(path, [f"{_yearless(now - 20 * _DAY)} old",
+                        f"{_yearless(now - 9 * _DAY)} last stamped",
+                        "  [3] written just now without a stamp"],
+                 mtime=now - 60)
+    sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now)
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        f"{_yearless(now - 9 * _DAY)} last stamped",
+        "  [3] written just now without a stamp"]
+
+    os.utime(path, (now - 9 * _DAY, now - 9 * _DAY))
+    sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now)
+    assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("max_age", [0, -5, float("nan"), None])
+def test_a_disabled_retention_touches_nothing(tmp_path, max_age):
+    """0 = off. NaN needs blocking explicitly: a NaN cutoff compares False against
+    everything, which would read as "all old" and empty the file."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "b.log"
+    data = _write_lines(path, [f"{_yearless(now - 30 * _DAY)} old"],
+                        mtime=now - 30 * _DAY)
+    assert sup.prune_log_by_age(path, max_age_sec=max_age, now=now) == 0
+    assert path.read_bytes() == data
+
+
+def test_prune_never_raises(tmp_path, capsys):
+    """Missing -> 0 and silent (the normal first-start case); cannot open -> 0
+    with one stderr line."""
+    import _supervisor as sup
+    assert sup.prune_log_by_age(tmp_path / "nope.log", max_age_sec=_DAY) == 0
+    assert capsys.readouterr().err == ""
+    assert sup.prune_log_by_age(tmp_path, max_age_sec=_DAY) == 0   # a directory
+    assert "prune_log_by_age" in capsys.readouterr().err
+
+
+def test_prune_rewrites_in_place_and_an_open_append_handle_keeps_working(
+        tmp_path):
+    """After the in-place rewrite, an append-mode handle that was already open must
+    write its next line at the **new** end of file, with no NUL hole in between.
+    Both launchers' `RetainedLog` and the library's logger are handles like that."""
+    import _supervisor as sup
+    now = time.time()
+    path = tmp_path / "w.log"
+    _write_lines(path, [f"{_yearless(now - 9 * _DAY)} old " + "x" * 2000,
+                        f"{_yearless(now - 60)} new"])
+    with open(path, "a", encoding="utf-8", buffering=1) as handle:
+        assert sup.prune_log_by_age(path, max_age_sec=7 * _DAY, now=now) > 0
+        handle.write("appended after the prune\n")
+    data = path.read_bytes()
+    assert b"\x00" not in data
+    assert data.decode("utf-8").splitlines() == [
+        f"{_yearless(now - 60)} new", "appended after the prune"]
+
+
+def test_prune_does_not_use_an_atomic_writer():
+    """The same exception as `trim_log`: `os.replace` is refused while another
+    process holds the file, and once refused the file is **never pruned again**.
+    Checks the call nodes, not a substring (the docstring itself talks about
+    `os.replace`)."""
+    import _supervisor as sup
+    tree = ast.parse(inspect.getsource(sup.prune_log_by_age))
+    calls = {ast.unparse(node.func) for node in ast.walk(tree)
+             if isinstance(node, ast.Call)}
+    assert not {"os.replace", "os.rename", "Path.replace"} & calls, calls
+
+
+class _StepClock:
+    def __init__(self, start=100.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+
+def test_retained_log_prunes_on_write_once_per_interval(tmp_path):
+    """Pruning while running hangs off the write path, throttled by a monotonic
+    clock: nothing before the interval, once when it is due, then the timer
+    restarts. The launcher's main thread spends its life in `proc.wait()`; only
+    the pump thread's writes move."""
+    import _supervisor as sup
+    wall = time.time()
+    path = tmp_path / "bot.log"
+    _write_lines(path, [f"{_yearless(wall - 9 * _DAY)} old",
+                        f"{_yearless(wall - 60)} new"])
+    clock = _StepClock()
+    log = sup.RetainedLog(path, max_age_sec=7 * _DAY, interval_sec=3600,
+                          clock=clock, wall_clock=lambda: wall)
+    try:
+        clock.now += 3599
+        sup.log_write(log, "before the interval\n")
+        assert "old" in path.read_text(encoding="utf-8"), (
+            "pruned before the interval was due")
+
+        clock.now += 1
+        sup.log_write(log, "after the interval\n")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert not any(line.endswith(" old") for line in lines), lines
+        assert lines[-1].endswith("after the interval"), lines
+        assert lines[-2].endswith("before the interval"), (
+            "a line this process wrote itself was pruned")
+        assert b"\x00" not in path.read_bytes()
+
+        # Append another old line: nothing more is pruned until the next interval.
+        with open(path, "ab") as raw:
+            raw.write(f"{_yearless(wall - 9 * _DAY)} stale again\n".encode())
+        calls = []
+        real = sup.prune_log_by_age
+        sup.prune_log_by_age = lambda *a, **k: calls.append(1) or real(*a, **k)
+        try:
+            clock.now += 10
+            sup.log_write(log, "soon after\n")
+            assert calls == [], (
+                "the timer did not restart after a prune -- every line prunes")
+            clock.now += 3600
+            sup.log_write(log, "next interval\n")
+            assert calls == [1]
+        finally:
+            sup.prune_log_by_age = real
+    finally:
+        log.close()
+    assert log.closed
+
+
+def test_retained_log_with_retention_off_never_prunes(tmp_path):
+    import _supervisor as sup
+    wall = time.time()
+    path = tmp_path / "bot.log"
+    _write_lines(path, [f"{_yearless(wall - 90 * _DAY)} ancient"])
+    clock = _StepClock()
+    log = sup.RetainedLog(path, max_age_sec=0.0, interval_sec=1,
+                          clock=clock, wall_clock=lambda: wall)
+    try:
+        clock.now += 10_000
+        sup.log_write(log, "x\n")
+    finally:
+        log.close()
+    assert "ancient" in path.read_text(encoding="utf-8")
+
+
+def test_a_failing_prune_never_costs_a_log_line(tmp_path, capsys):
+    """Whatever the prune raises, the line must still be written: `RetainedLog`
+    lives on the pump thread, and the pump thread stops for good on anything other
+    than `OSError` / `ValueError`, after which the child fills the pipe and hangs."""
+    import _supervisor as sup
+    path = tmp_path / "bot.log"
+    clock = _StepClock()
+    log = sup.RetainedLog(path, max_age_sec=_DAY, interval_sec=1, clock=clock)
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("prune exploded")
+
+    real = sup.prune_log_by_age
+    sup.prune_log_by_age = _boom
+    try:
+        clock.now += 5
+        log.write("survives\n")
+        log.write("and the next one too\n")
+    finally:
+        sup.prune_log_by_age = real
+        log.close()
+    assert path.read_text(encoding="utf-8") == (
+        "survives\nand the next one too\n")
+    assert "prune exploded" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("days, expected", [
+    (7, 7 * _DAY), (0.5, _DAY / 2), (0, 0.0), (-1, 0.0), (True, 0.0),
+    (False, 0.0), ("7", 0.0), (None, 0.0), (float("nan"), 0.0),
+    (float("inf"), 0.0), (10 ** 400, 0.0),
+])
+def test_log_retention_sec_rejects_what_is_not_a_positive_number(days,
+                                                                  expected):
+    import _supervisor as sup
+    assert sup.log_retention_sec(days) == expected
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
+def test_every_launcher_prunes_by_age_at_start_and_while_running(
+        launcher, tmp_path, monkeypatch):
+    """Through `main()`: old lines are pruned at start, and the log handed to the
+    child is a `RetainedLog` carrying **the retention from the config** (the one
+    that prunes hourly while running).
+
+    Both launchers are measured: if only one were wired, the other's log would keep
+    growing for months."""
+    module = _load_launcher(launcher)
+    log_attr = "WEBRUNNER_LOG" if "webrunner" in launcher else "BOT_LOG"
+    path = tmp_path / "launcher.log"
+    now = time.time()
+    _write_lines(path, [f"{_yearless(now - 5 * _DAY)} older than three days",
+                        f"{_yearless(now - 60)} recent"])
+    monkeypatch.setattr(module, log_attr, path)
+    monkeypatch.setattr(module, "LOCK_FILE", tmp_path / "test.lock")
+    monkeypatch.setattr(module, "acquire_single_instance_lock",
+                        lambda _path: _SpyLock())
+    monkeypatch.setattr(sys, "argv", [launcher])
+    monkeypatch.setattr(module, "apply_generation_selection",
+                        lambda *_a, **_k: None)
+    config = {"log_retention_days": 3.0, "webrunner_supervisor": {
+        "respawn_backoff_min_sec": 5, "respawn_backoff_max_sec": 300,
+        "healthy_threshold_sec": 60, "rapid_fail_threshold_sec": 30,
+        "rapid_fail_giveup_count": 99, "zero_progress_giveup_count": 99}}
+    monkeypatch.setattr(module, "load_bot_config", lambda: config)
+    if hasattr(module, "_chrome_slot"):
+        monkeypatch.setattr(module, "_chrome_slot", _FakeSlot())
+        monkeypatch.setattr(module, "_live_webrunner_pid", lambda: (None, True))
+        monkeypatch.setattr(module, "_save_pid", lambda _pid: None)
+        monkeypatch.setattr(module, "_clear_pid_if_ours", lambda _pid: None)
+        monkeypatch.setattr(module, "_network_is_up", lambda: True)
+    if hasattr(module, "_platform_runtime"):
+        # The platform's state directory is not created inside the repo (the lock
+        # and the log already point at tmp_path).
+        monkeypatch.setattr(module._platform_runtime, "ensure_state_dir",
+                            lambda *_a, **_k: tmp_path)
+
+    built = []
+    real_cls = module.RetainedLog
+
+    def _spy(log_path, **kwargs):
+        built.append((log_path, kwargs))
+        return real_cls(log_path, **kwargs)
+
+    monkeypatch.setattr(module, "RetainedLog", _spy)
+    handed = []
+
+    def _child(_cmd, log, **_kwargs):
+        handed.append(log)
+        raise _NoMoreRounds
+
+    monkeypatch.setattr(module, "stream_child", _child)
+    with pytest.raises(_NoMoreRounds):
+        module.main()
+
+    text = path.read_text(encoding="utf-8")
+    assert "older than three days" not in text, (
+        f"{launcher} did not prune old lines by `log_retention_days` at start")
+    assert f"{_yearless(now - 60)} recent" in text, (
+        "a line inside the retention was pruned")
+    assert built == [(path, {"max_age_sec": 3 * _DAY})], (
+        f"{launcher} did not build the hourly-pruning log with the configured "
+        f"retention: {built}")
+    assert len(handed) == 1 and type(handed[0]).__name__ == "RetainedLog", (
+        f"the log handed to the child is not the pruning object: {handed}")
+
+
+def test_the_bot_log_pump_prunes_by_age_only_when_asked(tmp_path, monkeypatch):
+    """A bot-started batch has no launcher `RetainedLog`: its `webrunner.log` is
+    pruned by `start_log_pump`'s own pump thread, sharing `RetainedLog`'s lock with
+    that thread's writes. Without `max_age_sec`, or with 0, it stays a plain append
+    handle and no old line is touched."""
+    import _supervisor as sup
+    wall = time.time()
+    built = []
+    real_cls = sup.RetainedLog
+
+    def _spy(log_path, **kwargs):
+        kwargs["interval_sec"] = 0.0          # the first write is already due
+        built.append(kwargs["max_age_sec"])
+        return real_cls(log_path, **kwargs)
+
+    monkeypatch.setattr(sup, "RetainedLog", _spy)
+
+    def _run(path, **kwargs):
+        _write_lines(path, [f"{_yearless(wall - 9 * _DAY)} old"],
+                     mtime=wall - 9 * _DAY)
+        stream = io.BytesIO("child line 子行程\n".encode("utf-8"))
+        thread = sup.start_log_pump(stream, path, **kwargs)
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        return path.read_text(encoding="utf-8")
+
+    kept = _run(tmp_path / "off.log")
+    assert built == [] and " old" in kept, "pruned without being asked"
+    kept = _run(tmp_path / "zero.log", max_age_sec=0.0)
+    assert built == [] and " old" in kept, "a retention of 0 should mean off"
+
+    text = _run(tmp_path / "on.log", max_age_sec=7 * _DAY)
+    assert built == [7 * _DAY], built
+    assert " old" not in text, "asked to prune by age but did not"
+    assert text.endswith("child line 子行程\n"), (
+        "the child's line was pruned or never written")
+    assert b"\x00" not in (tmp_path / "on.log").read_bytes()
+
 
 if __name__ == "__main__":
     sys.exit(main())

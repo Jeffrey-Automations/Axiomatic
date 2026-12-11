@@ -97,6 +97,10 @@
    見 `main()`）。同一個憑證上兩條連線會讓每則訊息被處理兩次、互動被兩邊搶著回覆。
    代價是那些行程沒有預設平台的頻道，所以背景迴圈主動貼出去的東西（批次事件回報、
    每日健康報告、狀態鏡像）只發生在預設平台那個行程上；單輪的問答與指令不受影響。
+   **記錄檔依時間清（`log_retention_days`）**：每支監督啟動器用 `_supervisor.RetainedLog`
+   在啟動時與每小時清自己的記錄檔（逐平台那份 bot 記錄檔、`webrunner.log`）；批次那一側全機
+   一份的記錄檔只由**拿到批次監督權的行程**清（`_prune_logs_by_age_if_due`，預設平台掛在
+   `_daily_health_loop`、其他平台掛在 `_run_transport_only`），驅動程式還寫著的檔只在沒有批次時碰。
 1. **批次產圖（`/run`）**：bot 取瀏覽器槽鎖（`_chrome_slot`）→ 清掃既有實例 → spawn webrunner、
    寫 `webrunner.pid`、放鎖 → `_watch_for_fallback` 監督 → webrunner `main()` →
    `run_preflight` → 建立 driver、登入與設定 → `ws.run_batch`：每個角色重讀四條佇列 →

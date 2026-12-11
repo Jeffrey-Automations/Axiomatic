@@ -543,6 +543,13 @@ Each launcher runs its child in a supervised loop with exponential backoff and
 a rapid-fail give-up, and tees the child's console output into a log file.
 Ctrl+C in a launcher window stops that loop cleanly.
 
+Log files keep only the last `log_retention_days` days (default `7`, fractions
+allowed; `0` = off, leaving only the size caps). Each launcher prunes its own log
+once at start and then every hour; the platform process that supervises the batch
+prunes `webrunner.prev.log`, plus `webrunner.log` / `chromedriver.log` /
+`chromedriver.prev.log` only while no batch is running. `.ndjson` files are not
+affected. See the [configuration reference](docs/config.md).
+
 **Single-instance protection** is an OS-held file lock, so it is released the
 moment a process disappears — there is no stale-flag state to clean up:
 

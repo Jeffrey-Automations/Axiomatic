@@ -326,6 +326,12 @@ _SIDE_EFFECT_LOGS = (
     ("discord_bot", "EVENTS_FILE"),
     ("discord_bot", "DOROSSI_EVENTS_FILE"),
     ("discord_bot", "GENERATE_HISTORY_FILE"),
+    # 不是附加寫入：bot 每分鐘那條迴圈每小時依時間**就地改寫**這幾個記錄檔，開機後第一輪
+    # 就清。任何跑 `_daily_health_loop` 的測試都會走到那一步，所以一樣導開，不靠每支測試
+    # 自己記得換。
+    ("discord_bot", "WEBRUNNER_LOG_PREV"),
+    ("discord_bot", "_CHROMEDRIVER_LOG"),
+    ("discord_bot", "_CHROMEDRIVER_LOG_PREV"),
     ("dorossi_backend", "DOROSSI_USAGE_FILE"),
     ("_webrunner_shared", "EVENTS_FILE"),
     # 不是記錄檔：`wake_autostart.py --profile` 留給監督者的一次性生成設定選擇。

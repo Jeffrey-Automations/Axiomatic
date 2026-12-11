@@ -22,6 +22,8 @@
   "min_free_disk_gb": 5.0,
   "_keep_bot_awake_comment": "監督批次期間，bot 持有 Windows 電源要求（PowerRequestExecutionRequired），讓 Modern Standby 不要暫停 bot 這個行程——否則批次在待命中崩潰要等主機醒來才有人重生它。保的是 bot 行程本身，不是「系統不進入待命」，也不涵蓋子行程。",
   "keep_bot_awake": true,
+  "_log_retention_comment": "記錄檔只留最近幾天。兩支啟動器在啟動時與執行中每小時清自己的記錄檔；監督批次的那個平台行程清批次那一側沒有人握著的記錄檔。可以是小數（0.5 ＝半天）；0 ＝關閉、只剩大小上限。啟動器在啟動時讀它，改了要重啟對應的行程。",
+  "log_retention_days": 7,
   "_dorossi_backend_comment": "Dorossi 對話後端。\"claude_code\" ＝呼叫本機的 Claude Code CLI（`claude -p`），用量走這台機器上那個登入帳號的方案；\"api\" ＝直接走 Anthropic API，憑證由 SDK 自己從 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN 環境變數解析，repo 裡不放任何祕密。兩個後端都是選用的：不裝也不填，整個 /dorossi 指令群就只是用不了，其他功能不受影響。",
   "dorossi_backend": "claude_code",
   "_dorossi_cc_tools_comment": "claude_code 後端的工具模式。\"off\"（預設，也是建議值）＝純聊天，停用所有工具，Dorossi 不能在主機執行 shell 或讀寫檔案。\"full\" ＝完整 agent（--permission-mode bypassPermissions），此時 owner_user_id 的訊息可以在主機**無確認**執行任意指令與讀寫檔案。只有你自己完全清楚後果時才開。",

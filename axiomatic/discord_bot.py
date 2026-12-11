@@ -57,6 +57,7 @@ import re
 import shutil as _shutil
 import subprocess
 import sys
+import threading
 import time
 from _claude_local_usage import claude_local_usage_totals
 import traceback
@@ -162,6 +163,9 @@ from _queue_consume import END_SENTINEL, is_end_marker as _is_end_marker
 # 單一實例鎖（見 main()）。`_supervisor` 是被動共用模組（純 stdlib、不 import
 # discord_bot），啟動器與本檔共用同一份鎖實作與同一個「已有實例」rc 契約。
 from _supervisor import (
+    LOG_PRUNE_INTERVAL_SEC,
+    log_retention_sec,
+    prune_log_by_age,
     start_log_pump,
     RC_ALREADY_RUNNING,
     RC_SETUP_INCOMPLETE,
@@ -741,6 +745,11 @@ WEBRUNNER_LOG = PROJECT_ROOT / "webrunner.log"
 # respawn 也走同一條路**——行程一崩潰，重生的第一件事就是把記錄崩潰原因的那
 # 份 log 洗掉。只保留一代：兩個檔案、體積可預期，而崩潰之後要看的正是上一輪。
 WEBRUNNER_LOG_PREV = PROJECT_ROOT / "webrunner.prev.log"
+# 瀏覽器驅動程式的兩份記錄檔。寫的是批次那一側（`_webrunner_shared` 同名常數，兩邊
+# 指向同一個檔名由 `test_bot_log_retention` 對帳）；bot 只在每小時依時間清舊行時碰它們，
+# 而且只在監督批次的那個行程、沒有任何批次行程時（見 `_log_age_prune_targets`）。
+_CHROMEDRIVER_LOG = PROJECT_ROOT / "chromedriver.log"
+_CHROMEDRIVER_LOG_PREV = PROJECT_ROOT / "chromedriver.prev.log"
 WEBRUNNER_PID_FILE = PROJECT_ROOT / "webrunner.pid"
 EVENTS_FILE = PROJECT_ROOT / "events.ndjson"
 DOROSSI_EVENTS_FILE = _platform_state(PROJECT_ROOT / "dorossi_events.ndjson")
@@ -14957,6 +14966,151 @@ def _rotate_periodic_ndjson_logs() -> None:
                   file=sys.stderr)
 
 
+# ---------- 記錄檔依時間清（`log_retention_days`）-------------------------------
+#
+# 兩支啟動器各自清自己寫的記錄檔（`RetainedLog`；bot 監督者的記錄檔逐平台一份，各平台
+# 的監督者清自己那一份）。這裡是 bot 那一半：每小時一次，清批次那一側**沒有人以繼承來
+# 的 handle 握著**的記錄檔。這幾個檔全機只有一份，所以**只有拿到批次監督權的那個行程**
+# 清（`batch_supervision_claimed()`）——它也是唯一會 spawn 批次、輪替 `webrunner.log`
+# 的行程，下面那把鎖因此蓋得住所有寫端；別的平台的行程什麼都不清。呼叫端有兩個：預設平台
+# 行程的 `_daily_health_loop`，以及其他平台行程的 `_run_transport_only`（那種行程沒有每分鐘
+# 那條迴圈，卻一樣可能拿到批次監督權）。分兩類，規則不同：
+#
+# * `WEBRUNNER_LOG_PREV`：唯一的寫端是本行程的 `_rotate_webrunner_log`（spawn 時在迴圈
+#   上 `os.replace`／複製進來）。清的時候握著 `_LOG_PRUNE_LOCK`，而 `_spawn_webrunner`
+#   輪替之前也拿同一把鎖，所以兩者不會交錯——批次在不在跑都可以清。
+# * `WEBRUNNER_LOG`、`_CHROMEDRIVER_LOG`、`_CHROMEDRIVER_LOG_PREV`：**只在完全沒有批次
+#   行程時清**。`chromedriver.log` 被瀏覽器自動化函式庫當成驅動程式的 stdout 交出去，那個
+#   handle 沒有附加語意，從外面截短之後驅動程式照舊寫在原本的位置、中間留下一整段 NUL；
+#   `chromedriver.prev.log` 由批次自己 `os.replace` 進來，被我們握著時那一步會失敗、
+#   那一輪的證據就沒了。`webrunner.log` 在批次執行中由寫它的那一側清：bot 起的批次是
+#   `start_log_pump(..., max_age_sec=…)` 的 `RetainedLog`，獨立啟動器起的是啟動器自己的
+#   `RetainedLog`——兩個清理者碰同一個檔會互相吃掉對方剛寫的行，所以 bot 這裡讓開。
+#   「沒有批次」要三件事都成立：本行程的批次不在（迴圈上讀 pid 檔判斷）、全機掃不到
+#   背景產圖程式、也掃不到獨立啟動器（兩個掃描都要完整，掃不完整當作有）。最後一件在
+#   鎖裡再看一次本行程的批次，所以 spawn 插不進「判定沒有批次」與「清完」之間。
+#
+# `.ndjson` 不在這裡：它們餵 `/gen history`、ETA 校準與稽核，維持既有的大小上限。
+#
+# 目標在**呼叫時**才從模組常數組出來，不在匯入時凍成 tuple：測試的 `conftest` 會把
+# `WEBRUNNER_LOG` 之類的常數導到暫存目錄，凍住的 tuple 會繞過那一層、指著正式的檔。
+
+
+def _log_age_prune_targets() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """回 `(握著鎖清, 沒有批次才清)` 兩組路徑。"""
+    return ((WEBRUNNER_LOG_PREV,),
+            (WEBRUNNER_LOG, _CHROMEDRIVER_LOG, _CHROMEDRIVER_LOG_PREV))
+
+
+# 本行程的批次記錄檔與定時清理之間的鎖。持有者只有兩個：清理執行緒（清的那幾毫秒到
+# 幾百毫秒）與 `_spawn_webrunner`（輪替＋起行程）。spawn 在事件迴圈上拿它，所以要有
+# 上限：等不到就照樣 spawn（輪替本來就有「改名失敗退成複製」那條路），只在 stderr 留一行。
+_LOG_PRUNE_LOCK = threading.Lock()
+_LOG_PRUNE_SPAWN_WAIT_SEC = 5.0
+_LOG_PRUNE_THREAD_WAIT_SEC = 30.0
+# 下一次該清的單調時刻。0.0＝開機後第一輪就清（「啟動時清一次」那一半）。
+_log_age_prune_next_mono = 0.0
+
+
+def _log_retention_sec_now() -> float:
+    """現在的保留期（秒）；0.0＝關閉。每次都讀 `BOT_CONFIG`，所以 `/config reload`
+    之後不必重啟就生效。"""
+    try:
+        return log_retention_sec(BOT_CONFIG.get("log_retention_days"))
+    except Exception as error:  # pylint: disable=broad-except
+        print(f"log retention setting unreadable: {error!r}", file=sys.stderr)
+        return 0.0
+
+
+def _no_batch_processes() -> bool:
+    """全機掃不到背景產圖程式與獨立啟動器，而且兩個掃描都完整。阻塞（psutil 全機掃描），
+    只在執行緒裡呼叫。掃不完整一律當作「有」：猜錯的代價是一段 NUL 或一輪證據。"""
+    pids, complete = _find_all_webrunner_pids()
+    if not complete or pids:
+        return False
+    launchers, complete = find_launcher_pids()
+    return complete and not launchers
+
+
+def _own_batch_running() -> bool:
+    proc = _webrunner_proc
+    try:
+        return proc is not None and proc.poll() is None
+    except Exception:  # pylint: disable=broad-except
+        return True
+
+
+def _prune_logs_by_age_blocking(retention_sec: float, *,
+                                no_batch_on_loop: bool) -> dict[str, int]:
+    """清一輪，回 `{檔名: 丟掉的位元組數}`。阻塞、會讀整個檔，**只在執行緒裡跑**。
+
+    `no_batch_on_loop` 是呼叫端在迴圈上判定的「本行程沒有批次」；False 時連全機掃描
+    都省掉，只清上一輪的記錄檔。永不 raise：`prune_log_by_age` 本身不丟例外，這裡再兜
+    一層，以免一次意外把每分鐘那條迴圈的這一輪帶走（迴圈本身另有兜底）。
+    """
+    dropped: dict[str, int] = {}
+    now = time.time()
+
+    def prune(path: Path) -> None:
+        try:
+            dropped[path.name] = prune_log_by_age(
+                path, max_age_sec=retention_sec, now=now)
+        except Exception as error:  # pylint: disable=broad-except
+            print(f"log age prune({path.name}) failed: {error!r}",
+                  file=sys.stderr)
+
+    locked, when_no_batch = _log_age_prune_targets()
+    try:
+        no_batch = no_batch_on_loop and _no_batch_processes()
+    except Exception as error:  # pylint: disable=broad-except
+        print(f"log age prune: batch scan failed: {error!r}", file=sys.stderr)
+        no_batch = False
+    if not _LOG_PRUNE_LOCK.acquire(timeout=_LOG_PRUNE_THREAD_WAIT_SEC):
+        print("log age prune: lock busy, batch logs skipped this round",
+              file=sys.stderr)
+        return dropped
+    try:
+        for path in locked:
+            prune(path)
+        # 掃描是在鎖外做的（全機掃描要幾百毫秒，不該讓 spawn 等那麼久）；拿到鎖之後
+        # spawn 已經被擋在外面，所以只要本行程的批次此刻還沒起來，判定就還成立。
+        if no_batch and not _own_batch_running():
+            for path in when_no_batch:
+                prune(path)
+    finally:
+        _LOG_PRUNE_LOCK.release()
+    return dropped
+
+
+async def _prune_logs_by_age_if_due() -> dict[str, int] | None:
+    """背景迴圈呼叫（見本節開頭）；以單調時鐘節流成每 `LOG_PRUNE_INTERVAL_SEC` 一次。
+
+    回這一輪的結果，沒輪到、關閉或本行程沒有批次監督權時回 None。下一次的時刻在動手
+    **之前**就排好，所以一次失敗不會變成每分鐘重試。真正讀寫檔案的部分一律
+    `asyncio.to_thread`：`chromedriver.prev.log` 一份就有幾十 MB。
+    """
+    global _log_age_prune_next_mono
+    mono = time.monotonic()
+    if mono < _log_age_prune_next_mono:
+        return None
+    _log_age_prune_next_mono = mono + LOG_PRUNE_INTERVAL_SEC
+    retention_sec = _log_retention_sec_now()
+    if retention_sec <= 0:
+        return None
+    try:
+        # 批次那一側的檔全機一份，只歸監督批次的那個平台行程清（見本節開頭）。
+        if not batch_supervision_claimed():
+            return None
+        # 讀 pid 檔留在迴圈上：那個檔是 bot 自己在迴圈上 `os.replace` 換掉的。
+        no_batch_on_loop = not _webrunner_alive()
+        return await asyncio.to_thread(
+            _prune_logs_by_age_blocking, retention_sec,
+            no_batch_on_loop=no_batch_on_loop)
+    except Exception as error:  # pylint: disable=broad-except
+        print(f"log age prune failed: {error!r}", file=sys.stderr)
+        return None
+
+
 def _rotate_webrunner_log() -> None:
     """把上一輪的 log 留成 `webrunner.prev.log`，呼叫端隨後才截斷開新的。
 
@@ -15055,79 +15209,94 @@ def _spawn_webrunner(*,
     if not script.exists():
         print(f"_spawn_webrunner: missing script {script.name}", file=sys.stderr)
         return False, "啟動失敗：找不到背景程式檔，請查看 log。"
-    if _webrunner_log_handle and not _webrunner_log_handle.closed:
-        _webrunner_log_handle.close()
-    _rotate_webrunner_log()
-    WEBRUNNER_LOG.write_text("", encoding="utf-8")
-    _webrunner_log_handle = open(WEBRUNNER_LOG, "a", encoding="utf-8", buffering=1)
-    # webrunner.log is wiped above (per-run); the append-only ndjson logs would
-    # otherwise grow forever, so trim them to a recent tail here. After trimming
-    # events.ndjson, advance _event_offset to the new size so the watcher reads
-    # only NEW events (it auto-resets to 0 on shrink, which would replay the
-    # kept tail otherwise).
-    #
-    # **這裡要列的是「每一個 append-only 的 ndjson」，不是「跟批次有關的那幾個」。**
-    # `audit.ndjson` 早就是 Discord 那一側的檔，跟批次無關卻列在這裡——判準一直是
-    # 「會無限長大」而不是「誰寫的」。漏掉的兩個都是安靜的：檔案照長，只有
-    # `/gen history`、`/dorossi logs` 與儀表板的每一次輪詢在**逐行讀整份**，代價
-    # 隨檔案線性上升而沒有任何錯誤訊息。
-    # `_rotate_ndjson_tail` 在未達門檻時只做一次 `stat()` 就回 None，所以對成長
-    # 很慢的檔案而言接上去是零成本的；反過來說，「現在長得慢」是**當下用量**的
-    # 性質而不是程式保證的上界（見 `test_every_append_only_ndjson_log_is_bounded`）。
-    new_events_size = _rotate_ndjson_tail(EVENTS_FILE)
-    if new_events_size is not None:
-        _event_offset = new_events_size
-        # offset 被拉到檔尾＝尾端還沒讀的事件被跳過了，那段不能算成沉默。
-        _single_image_events_skipped()
-    _rotate_ndjson_tail(AUDIT_FILE)
-    _rotate_ndjson_tail(GENERATE_HISTORY_FILE)
-    _rotate_ndjson_tail(DOROSSI_EVENTS_FILE)
-    argv = [sys.executable, "-u", str(script)]
-    if single_image_server:
-        # **宣告**模式，不要讓被 spawn 的行程自己從「磁碟上有沒有請求檔」去推
-        # 論——那個推論會讓一個 `/run` 批次在走進批次迴圈**之前**就把自己當成
-        # 單張伺服器，服務完就 rc=0 收工，而兩邊的監督者都把 rc=0 讀成「乾淨
-        # 跑完」，於是無人值守的批次安靜地停掉（2026-06-27 的實際事故）。
-        argv.append(SINGLE_IMAGE_SERVER_FLAG)
-    # **`encoding=` 只管這一端。** 上面那個 `open(..., encoding="utf-8")` 決定的
-    # 是 **bot 自己**往這個 handle 寫的那幾行；子行程拿到的是 **fd**，它照自己的
-    # `sys.stdout.encoding` 編碼，而 stdout 接到**檔案**（不是主控台）時 CPython
-    # 用系統地區編碼——本機是 cp950。所以少了這個 env，`webrunner.log` 會是一份
-    # **混合編碼**的檔案：bot 那幾行 UTF-8、子行程那幾行 cp950。
-    #
-    # 下場不是例外，是**安靜的**：bot 讀這個檔的地方都是 `errors="replace"`——
-    # `_webrunner_log_lines`（`/log tail|grep|errors` 與健康報告的兩個計數共用）與
-    # `_log_size_and_line_count`（`/log size`）；儀表板只讀它的修改時間——所以中文
-    # 進度行只會變成一串 U+FFFD 送進聊天平台，沒有紅字、沒有 traceback。實測（乾淨環境，2026-09-12）：
-    # 兩行繁中 → **27 個 U+FFFD**，strict UTF-8 解碼失敗在第 54 個位元組（正好是
-    # 子行程輸出的起點）；帶上這個 env 之後 0 個。
-    #
-    # 為什麼這麼久沒人發現：走 launcher 那條路（`start_webrunner.py` →
-    # `_supervisor.stream_child`）**有**設這個變數，所以磁碟上那份通常是乾淨的；
-    # 只有走 bot `/run` 起的那份才壞。兩份分得出來——launcher 那份每行有
-    # `[MM-DD HH:MM:SS]` 前綴，bot 這條是子行程位元組直落、沒有前綴。
-    #
-    # 用**覆寫**不是 `setdefault`：呼叫端環境若帶著一個錯的值（`cp950`／`big5`），
-    # 讓步等於照那個錯的編、我們照 utf-8 解，結果一樣是 mojibake。
-    _webrunner_proc = _job_popen(
-        argv, guarded=True, keep_alive=True,
-        cwd=str(PROJECT_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8",
-             "WEBRUNNER_GENERATION_IDENTITY": GENERATION_IDENTITY},
-    )
-    start_log_pump(getattr(_webrunner_proc, "stdout", None), WEBRUNNER_LOG)
-    _webrunner_pid = _webrunner_proc.pid
-    _webrunner_variant = "je"
-    # bot 的認知跟上面那個 argv 來自**同一個參數**，所以兩者不可能不一致。只在
-    # 真的生出行程之後才寫：上面兩個早退（stop 要求中／找不到腳本）什麼都沒
-    # spawn，不該去動這個旗標（兩個 spawn 前會清它的呼叫端已經清成 False）。
-    _webrunner_oneshot = single_image_server
-    # 服務看門狗：「死了」的空窗從最近一次 spawn 起算，bot 自己的重生（監督者退避、
-    # one-shot 重起閥門）永遠不會被當成「死了沒人管」。
-    _webrunner_spawned_mono = time.monotonic()
-    _save_pid(_webrunner_proc.pid)
+    # 定時依時間清記錄檔的執行緒也拿這把鎖（`_prune_logs_by_age_blocking`）：輪替、截斷與
+    # 起行程都在鎖裡，所以清理不會插在「把 log 改名成 .prev」與「新的批次開始寫」中間，
+    # 也不會在本行程的批次剛起來、還沒被看見的那一瞬間清批次那一側的檔。等不到（清理
+    # 卡住）就照樣 spawn：能起批次比那一小時的清理重要。
+    prune_lock_held = _LOG_PRUNE_LOCK.acquire(timeout=_LOG_PRUNE_SPAWN_WAIT_SEC)
+    if not prune_lock_held:
+        print("_spawn_webrunner: log prune lock busy; spawning anyway",
+              file=sys.stderr)
+    try:
+        if _webrunner_log_handle and not _webrunner_log_handle.closed:
+            _webrunner_log_handle.close()
+        _rotate_webrunner_log()
+        WEBRUNNER_LOG.write_text("", encoding="utf-8")
+        _webrunner_log_handle = open(WEBRUNNER_LOG, "a", encoding="utf-8", buffering=1)
+        # webrunner.log is wiped above (per-run); the append-only ndjson logs would
+        # otherwise grow forever, so trim them to a recent tail here. After trimming
+        # events.ndjson, advance _event_offset to the new size so the watcher reads
+        # only NEW events (it auto-resets to 0 on shrink, which would replay the
+        # kept tail otherwise).
+        #
+        # **這裡要列的是「每一個 append-only 的 ndjson」，不是「跟批次有關的那幾個」。**
+        # `audit.ndjson` 早就是 Discord 那一側的檔，跟批次無關卻列在這裡——判準一直是
+        # 「會無限長大」而不是「誰寫的」。漏掉的兩個都是安靜的：檔案照長，只有
+        # `/gen history`、`/dorossi logs` 與儀表板的每一次輪詢在**逐行讀整份**，代價
+        # 隨檔案線性上升而沒有任何錯誤訊息。
+        # `_rotate_ndjson_tail` 在未達門檻時只做一次 `stat()` 就回 None，所以對成長
+        # 很慢的檔案而言接上去是零成本的；反過來說，「現在長得慢」是**當下用量**的
+        # 性質而不是程式保證的上界（見 `test_every_append_only_ndjson_log_is_bounded`）。
+        new_events_size = _rotate_ndjson_tail(EVENTS_FILE)
+        if new_events_size is not None:
+            _event_offset = new_events_size
+            # offset 被拉到檔尾＝尾端還沒讀的事件被跳過了，那段不能算成沉默。
+            _single_image_events_skipped()
+        _rotate_ndjson_tail(AUDIT_FILE)
+        _rotate_ndjson_tail(GENERATE_HISTORY_FILE)
+        _rotate_ndjson_tail(DOROSSI_EVENTS_FILE)
+        argv = [sys.executable, "-u", str(script)]
+        if single_image_server:
+            # **宣告**模式，不要讓被 spawn 的行程自己從「磁碟上有沒有請求檔」去推
+            # 論——那個推論會讓一個 `/run` 批次在走進批次迴圈**之前**就把自己當成
+            # 單張伺服器，服務完就 rc=0 收工，而兩邊的監督者都把 rc=0 讀成「乾淨
+            # 跑完」，於是無人值守的批次安靜地停掉（2026-06-27 的實際事故）。
+            argv.append(SINGLE_IMAGE_SERVER_FLAG)
+        # **`encoding=` 只管這一端。** 上面那個 `open(..., encoding="utf-8")` 決定的
+        # 是 **bot 自己**往這個 handle 寫的那幾行；子行程拿到的是 **fd**，它照自己的
+        # `sys.stdout.encoding` 編碼，而 stdout 接到**檔案**（不是主控台）時 CPython
+        # 用系統地區編碼——本機是 cp950。所以少了這個 env，`webrunner.log` 會是一份
+        # **混合編碼**的檔案：bot 那幾行 UTF-8、子行程那幾行 cp950。
+        #
+        # 下場不是例外，是**安靜的**：bot 讀這個檔的地方都是 `errors="replace"`——
+        # `_webrunner_log_lines`（`/log tail|grep|errors` 與健康報告的兩個計數共用）與
+        # `_log_size_and_line_count`（`/log size`）；儀表板只讀它的修改時間——所以中文
+        # 進度行只會變成一串 U+FFFD 送進聊天平台，沒有紅字、沒有 traceback。實測（乾淨環境，2026-09-12）：
+        # 兩行繁中 → **27 個 U+FFFD**，strict UTF-8 解碼失敗在第 54 個位元組（正好是
+        # 子行程輸出的起點）；帶上這個 env 之後 0 個。
+        #
+        # 為什麼這麼久沒人發現：走 launcher 那條路（`start_webrunner.py` →
+        # `_supervisor.stream_child`）**有**設這個變數，所以磁碟上那份通常是乾淨的；
+        # 只有走 bot `/run` 起的那份才壞。兩份分得出來——launcher 那份每行有
+        # `[MM-DD HH:MM:SS]` 前綴，bot 這條是子行程位元組直落、沒有前綴。
+        #
+        # 用**覆寫**不是 `setdefault`：呼叫端環境若帶著一個錯的值（`cp950`／`big5`），
+        # 讓步等於照那個錯的編、我們照 utf-8 解，結果一樣是 mojibake。
+        _webrunner_proc = _job_popen(
+            argv, guarded=True, keep_alive=True,
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                 "WEBRUNNER_GENERATION_IDENTITY": GENERATION_IDENTITY},
+        )
+        # 批次執行中的 `webrunner.log` 由抽水執行緒自己依時間清（`RetainedLog`，與它的
+        # 寫入共用一把鎖）；定時清理在有批次時讓開這個檔，見 `_prune_logs_by_age_blocking`。
+        start_log_pump(getattr(_webrunner_proc, "stdout", None), WEBRUNNER_LOG,
+                       max_age_sec=_log_retention_sec_now())
+        _webrunner_pid = _webrunner_proc.pid
+        _webrunner_variant = "je"
+        # bot 的認知跟上面那個 argv 來自**同一個參數**，所以兩者不可能不一致。只在
+        # 真的生出行程之後才寫：上面兩個早退（stop 要求中／找不到腳本）什麼都沒
+        # spawn，不該去動這個旗標（兩個 spawn 前會清它的呼叫端已經清成 False）。
+        _webrunner_oneshot = single_image_server
+        # 服務看門狗：「死了」的空窗從最近一次 spawn 起算，bot 自己的重生（監督者退避、
+        # one-shot 重起閥門）永遠不會被當成「死了沒人管」。
+        _webrunner_spawned_mono = time.monotonic()
+        _save_pid(_webrunner_proc.pid)
+    finally:
+        if prune_lock_held:
+            _LOG_PRUNE_LOCK.release()
     # The script name / PID / log path must not reach Discord — log to stderr,
     # return a generic status the callers post to the channel.
     print(f"_spawn_webrunner: started {script.name} pid={_webrunner_proc.pid}; "
@@ -24988,6 +25157,9 @@ async def _daily_health_loop() -> None:
             # 放進 try 是為了讓連 `_rotate_periodic_ndjson_logs` 自己都沒接住的
             # 錯誤也只損失這一輪，不會把整條迴圈帶走。
             _rotate_periodic_ndjson_logs()
+            # 記錄檔依時間清。同樣在 `enabled` 閘外面、try 裡面；自己以單調時鐘節流成
+            # 每小時一次（開機後第一輪就清），讀寫檔案丟執行緒。
+            await _prune_logs_by_age_if_due()
             # 同上，刻意在 `enabled` 閘**外面**：關掉健康報告不該連「我跑的是哪一
             # 版程式碼」一起關掉。自己有間隔節流，正常情況下什麼都不印，而且**回
             # 傳值不得拿去做任何判斷**——漂移是純診斷，接進控制流程只會誤殺。
@@ -29400,6 +29572,10 @@ async def _run_transport_only() -> bool:
     while True:
         await asyncio.sleep(_TRANSPORT_ONLY_RECHECK_SEC)
         _ensure_chat_transports_alive(source="watchdog")
+        # 這個行程沒有 `_daily_health_loop`，但它可能拿到了批次監督權——那時批次那一側
+        # 的記錄檔只能由它清（`_prune_logs_by_age_if_due` 自己看監督權、自己節流成每小時
+        # 一次、讀寫檔案丟執行緒，而且永不 raise）。
+        await _prune_logs_by_age_if_due()
 
 
 def main(argv: list[str] | None = None) -> int:

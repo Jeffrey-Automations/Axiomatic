@@ -139,6 +139,8 @@ _DELIBERATELY_SHARED = {
     "LAUNCHER_SCRIPT": "程式檔，不是狀態",
     "WEBRUNNER_LOG": "批次的記錄檔（一次批次一份，不是一個平台一份）",
     "WEBRUNNER_LOG_PREV": "同上，批次上一輪的記錄檔",
+    "_CHROMEDRIVER_LOG": "批次的瀏覽器驅動程式記錄檔（批次那一側寫，bot 只依時間清）",
+    "_CHROMEDRIVER_LOG_PREV": "同上，上一個驅動程式工作階段的記錄檔",
     "WEBRUNNER_PID_FILE": "批次的 pid 檔（磁碟契約）",
     "EVENTS_FILE": "webrunner 寫、bot 讀的事件串流（磁碟契約）",
     "DOM_REQUEST_FILE": "bot 寫、webrunner 讀的請求檔（磁碟契約）",
@@ -524,6 +526,13 @@ def test_the_transport_only_loop_starts_and_revives_its_transport(monkeypatch):
     monkeypatch.setattr(b, "_chat_transport_tasks", {})
     monkeypatch.setattr(b, "_build_chat_transports", lambda: None)
     monkeypatch.setattr(b, "_TRANSPORT_ONLY_RECHECK_SEC", 0.01)
+    prunes = []
+
+    async def _prune():
+        prunes.append(1)
+
+    # 每一輪也會依時間清批次那一側的記錄檔；這裡只量救活，所以換成不碰檔案的替身。
+    monkeypatch.setattr(b, "_prune_logs_by_age_if_due", _prune)
 
     async def _probe():
         task = asyncio.ensure_future(b._run_transport_only())
@@ -541,6 +550,9 @@ def test_the_transport_only_loop_starts_and_revives_its_transport(monkeypatch):
     assert transport.runs >= 2, (
         f"transport 只跑了 {transport.runs} 次——死掉之後沒有被救活，"
         "而那個症狀是「那個平台停了，沒有人講」")
+    assert prunes, (
+        "沒有登入的行程從來沒有呼叫記錄檔清理——它拿到批次監督權時，批次那一側的"
+        "記錄檔就沒有人清")
 
 
 def test_the_transport_only_loop_says_so_when_it_has_nothing_to_run(capsys,

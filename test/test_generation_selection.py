@@ -420,7 +420,8 @@ def _launcher(name, tmp_path, monkeypatch, rounds=2, platform="discord"):
         monkeypatch.setattr(module, "_clear_pid_if_ours", lambda _pid: None)
         monkeypatch.setattr(module, "_network_is_up", lambda: True)
         # 放棄門檻寫死得比測試的輪數高，不跟著正式設定檔走。
-        monkeypatch.setattr(module, "load_bot_config", lambda: {"webrunner_supervisor": {
+        monkeypatch.setattr(module, "load_bot_config", lambda: {
+            "log_retention_days": 0.0, "webrunner_supervisor": {
             "respawn_backoff_min_sec": 5, "respawn_backoff_max_sec": 300,
             "healthy_threshold_sec": 60, "rapid_fail_threshold_sec": 30,
             "rapid_fail_giveup_count": 99, "zero_progress_giveup_count": 99}})

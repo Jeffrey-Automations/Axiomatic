@@ -1154,6 +1154,28 @@ def test_a_bot_key_written_as_null_is_not_mistaken_for_an_absent_one(
     assert key in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("value, expected", [
+    (0, 0.0),            # 0 ＝關閉，是合法值，不得被打回預設
+    (3, 3.0),
+    (0.5, 0.5),          # 半天
+    (True, 7.0),         # `bool` 是 `int` 的子類：`True` 不得變成「保留一天」
+    (False, 7.0),
+    (-1, 7.0),
+    ("7", 7.0),
+    (None, 7.0),
+])
+def test_log_retention_days_is_validated_like_its_siblings(
+        tmp_path, monkeypatch, value, expected):
+    """`log_retention_days`：非負數、0 ＝關閉、`True`／`False` 不算數字。
+
+    預設先釘住，否則把預設改成 0 的話「壞值 → 預設」那幾列會跟「0 → 0」分不開。
+    """
+    assert bo._DEFAULT_BOT_CONFIG["log_retention_days"] == 7.0
+    cfg = _bot_cfg_with(tmp_path, monkeypatch, {"log_retention_days": value})
+    assert cfg["log_retention_days"] == expected
+    assert type(cfg["log_retention_days"]) is float
+
+
 def test_a_bot_value_equal_to_the_default_is_not_reported_as_rejected(
         tmp_path, monkeypatch, capsys):
     """使用者明確寫下一個剛好等於預設的值，不該被指控成設定沒生效。
