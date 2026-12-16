@@ -187,6 +187,11 @@ dorossi_usage.ndjson.tmp
 dorossi_models.json
 dorossi_models.json.tmp
 dorossi_workspace/
+# The dashboard command console's inbox and replies. The real files live under
+# state/dashboard/ (covered by state/); these are their base names.
+dashboard_console_in/
+dashboard_console_out.json
+dashboard_console_out.json.tmp
 events.ndjson
 events.ndjson.tmp
 .backup/

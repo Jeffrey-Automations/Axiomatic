@@ -89,6 +89,7 @@ import those, because they are standalone, stateless, driver-agnostic code.
 |---|---|
 | `axiomatic/_chat_platform.py` | The adapter seam: identity mapping, capability flags, outbound-argument normalisation, the transport registry |
 | `axiomatic/_telegram_transport.py` | One platform. Every further platform is one more `_*_transport.py` |
+| `axiomatic/_dashboard_transport.py` | The local dashboard's command console: a platform whose pipe is files on disk (`_dashboard_console.py`), and the one that needs no token file |
 | `axiomatic/_platform_runtime.py` | Which platform this process serves, and where its own state, lock and log live |
 
 **The command host** (the module name is historical; it is not platform-specific)
@@ -286,6 +287,27 @@ of logs look perfectly normal.
 
 Queue editing is unaffected: the queues live on disk, so editing them from any
 platform works. Only *who supervises the batch* is decided by the lock.
+
+### The dashboard's command console
+
+The local dashboard (`py -3 axiomatic/dashboard_server.py`) can carry a command
+console: type slash commands (with completion) or questions, and the replies
+appear on the same page. The console is a platform of its own, `dashboard`, so
+like every other platform it runs in its own process (`start_platforms.py`
+starts `start_discord_bot.py --platform dashboard` for it). It needs **no token
+file**, because it reaches no outside service: the dashboard and that process
+talk only through files under `state/dashboard/`. It is off by default; to switch
+it on, set `platforms.dashboard.enabled` to `true` and list `"local"` in
+`platforms.dashboard.owner_user_ids` (without that, host-control commands are
+refused from the console), then run `start_platforms.py` and restart the
+dashboard. It opens only while the dashboard is bound to loopback. Details are in
+[`docs/platforms.md`](docs/platforms.md).
+
+The console appears only on a page opened from the link the dashboard prints in
+its own window at startup (`http://127.0.0.1:8765/#token=…`); a URL without
+`#token=` shows the read-only status only. The token is not in the page and
+changes every time the dashboard starts. That link is the console's key, so do
+not share it.
 
 ### Presence detection and updates only
 
@@ -663,7 +685,7 @@ itself once the limit resets, so you never have to remember to ask again.
 | [`docs/setup.md`](docs/setup.md) | First-time install, step by step |
 | [`docs/config.md`](docs/config.md) | Every configuration key |
 | [`docs/platforms.md`](docs/platforms.md) | Running on platforms without a slash menu |
-| [`docs/dashboard.md`](docs/dashboard.md) | The local read-only status dashboard |
+| [`docs/dashboard.md`](docs/dashboard.md) | The local status dashboard and its optional command console |
 | [`docs/desktop.md`](docs/desktop.md) | Desktop automation (mouse, keyboard, windows, screen, locating) and the macro syntax |
 | [`docs/dorossi.md`](docs/dorossi.md) | Dorossi questions, sessions, autonomous tasks, the usage limit |
 | [`docs/workflow.md`](docs/workflow.md) | Pairing rules, fallbacks, the stop marker |

@@ -4,12 +4,20 @@ Run:
     py -3 axiomatic/dashboard_server.py
 
 It serves a small HTML dashboard at http://127.0.0.1:8765/ and JSON at
-/api/status. Stdlib-only, read-only, local bind by default.
+/api/status. Stdlib-only, local bind by default. Read-only unless the command
+console is switched on (`platforms.dashboard.enabled`, loopback only): then the
+page also posts commands into the console's inbox (`_dashboard_console`), which
+the `dashboard` platform process reads (`_dashboard_transport`). The console's
+per-run token is NOT in the page; it is printed once on startup, as the fragment
+of `http://<host>:<port>/#token=<token>`, and only a page opened from that link
+can use the console.
 """
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
+import secrets
 import shutil
 import sys
 import time
@@ -25,6 +33,7 @@ try:
         platform_file as _platform_state)
     from _run_progress import read_progress
     from _generation_config import GENERATION_PROFILE, require_current_profile
+    import _dashboard_console as console
 except ImportError:
     from axiomatic._bot_config import load_bot_config  # type: ignore
     from axiomatic._process_control import _pid_alive  # type: ignore
@@ -33,6 +42,7 @@ except ImportError:
         platform_file as _platform_state)
     from axiomatic._run_progress import read_progress  # type: ignore
     from axiomatic._generation_config import GENERATION_PROFILE, require_current_profile
+    from axiomatic import _dashboard_console as console  # type: ignore
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +61,15 @@ WEBRUNNER_PID_FILE = PROJECT_ROOT / "webrunner.pid"
 WEBRUNNER_PAUSE_FILE = PROJECT_ROOT / "webrunner.pause"
 BATCH_LABEL_FILE = PROJECT_ROOT / "batch_label.txt"
 OUTPUT_ROOT = PROJECT_ROOT / "output"
+COMMANDS_JSON = PROJECT_ROOT / "commands" / "commands.json"
+# Largest console request body, in bytes (the JSON). `MAX_REQUEST_CHARS` counts
+# characters and a CJK character is three bytes, so allow four times that.
+CONSOLE_MAX_BODY_BYTES = 4 * console.MAX_REQUEST_CHARS + 256
+# How long a console POST may take to deliver its (bounded) body before it is
+# treated as missing. The body is read before any gate answers (see
+# `Handler._read_console_body`), so this bounds how long a client that declares a
+# body and never sends it can hold a server thread.
+CONSOLE_BODY_READ_TIMEOUT_SEC = 5.0
 # 批次的四個佇列檔。角色二是**位置對應**的：空行代表「這一對拿掉角色二」，所以算行數、
 # 不略過空行；另外三個空行不算一筆（與 `read_todo_entries` 同一套規則）。
 QUEUE_FILES = {
@@ -366,7 +385,23 @@ def build_status(platform: str | None = None) -> dict:
         # 這一份狀態讀的是哪一個平台；`platforms` 是頁首下拉選單的選項。
         "platform": chosen,
         "platforms": platforms,
+        # The command console is not per-platform: it always talks to the
+        # `dashboard` platform's process, whichever platform this page shows.
+        "console": {"enabled": Handler.console_enabled,
+                    "pending": console.pending_count() if Handler.console_enabled else 0},
     }
+
+
+def command_names() -> list:
+    """Slash command names for the console's completion (`commands/commands.json`'s
+    `name`). An empty list when it cannot be read."""
+    try:
+        data = json.loads(COMMANDS_JSON.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    rows = data.get("commands") if isinstance(data, dict) else None
+    return [row["name"] for row in rows or []
+            if isinstance(row, dict) and isinstance(row.get("name"), str)]
 
 
 HTML = """<!doctype html>
@@ -410,7 +445,18 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;background:var(--code);b
   padding:12px;max-height:360px;overflow:auto;font-size:12px}
 #platform{font:inherit;padding:2px 6px;border-radius:6px;border:1px solid var(--line);
   background:var(--panel);color:var(--text)}
+#console form{display:flex;gap:8px}
+#console input{flex:1;min-width:0;font:inherit;padding:6px 10px;border-radius:6px;
+  border:1px solid var(--line);background:var(--bg);color:var(--text)}
+#console-log{margin-top:10px;max-height:420px;overflow:auto;background:var(--code);border-radius:8px;
+  padding:8px 12px;font-size:13px}
+#console-log .msg{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;padding:4px 0;
+  border-bottom:1px solid var(--line)}
+#console-log .msg time{color:var(--muted);font-variant-numeric:tabular-nums}
+#console-log .msg div{white-space:pre-wrap;overflow-wrap:anywhere}
+#console-log .msg.mine div{color:var(--accent)}
 details summary{cursor:pointer;color:var(--muted)}
+[hidden]{display:none !important}
 </style>
 <header>
   <h1>Axiomatic 儀表板</h1>
@@ -458,6 +504,16 @@ details summary{cursor:pointer;color:var(--muted)}
   <section class="wide">
     <h2>最近的批次事件</h2>
     <ol class="events" id="events"></ol>
+  </section>
+  <section class="wide" id="console" hidden>
+    <h2>指令主控台</h2>
+    <p class="meta" id="console-locked" hidden>這個頁面目前只顯示狀態。要使用指令主控台，請開啟儀表板啟動時印在它自己視窗裡的那個連結（每次啟動都不同）；那個連結等同主控台的鑰匙，不要分享給別人。</p>
+    <form id="console-form" hidden>
+      <input id="console-input" autocomplete="off" placeholder="/gen progress" aria-label="指令" list="console-commands">
+      <datalist id="console-commands"></datalist>
+      <button type="submit">送出</button>
+    </form>
+    <div id="console-log" aria-live="polite" hidden></div>
   </section>
   <section class="wide">
     <details><summary>原始狀態（JSON）</summary><pre id="raw">loading...</pre></details>
@@ -513,6 +569,9 @@ function render(s){
   setText('s-mem', sys.memory_percent === null || sys.memory_percent === undefined ? '' : sys.memory_percent + '%');
   setText('updated', clock(s.ts));
   renderPlatforms(s.platforms || [], s.platform);
+  const consoleOn = Boolean(s.console && s.console.enabled);
+  $('console').hidden = !consoleOn;
+  if(consoleOn) startConsole();
   $('raw').textContent = JSON.stringify(s, null, 2);
 }
 let chosenPlatform = '';
@@ -538,6 +597,99 @@ async function load(){
     setText('updated', '讀取失敗，稍後重試');
   }
 }
+// 指令主控台。權杖每次儀表板啟動時產生，**不在這一頁裡**（任何本機程式都 GET 得到這一頁）：
+// 儀表板啟動時把 `http://<位址>:<埠>/#token=<權杖>` 印在它自己的視窗。`#` 之後的片段瀏覽器不會
+// 送給伺服器，所以不會出現在存取紀錄或 Referer。這裡讀出來存進 sessionStorage（只有這個分頁、
+// 這個來源讀得到），再用 replaceState 從網址列拿掉。跨站的頁面讀不到它，也送不出帶這個標頭的
+// 請求（自訂標頭要預檢，而這裡不回任何跨站許可）。
+const TOKEN_KEY = 'axiomatic-console-token';
+function readConsoleToken(){
+  const match = /(?:^#|&)token=([^&]*)/.exec(location.hash || '');
+  if(match){
+    let token = '';
+    try { token = decodeURIComponent(match[1]); } catch (error) { token = ''; }
+    history.replaceState(null, '', location.pathname + location.search);
+    if(token){
+      try { sessionStorage.setItem(TOKEN_KEY, token); } catch (error) { /* 沒存也能用到關分頁 */ }
+      return token;
+    }
+  }
+  try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (error) { return ''; }
+}
+let CONSOLE_TOKEN = readConsoleToken();
+let consoleRev = 0, consoleTimer = null;
+const consoleRows = new Map();
+function consoleFetch(path, options){
+  options = Object.assign({cache: 'no-store'}, options || {});
+  options.headers = Object.assign({'X-Console-Token': CONSOLE_TOKEN}, options.headers || {});
+  return fetch(path, options);
+}
+// 沒有權杖、或權杖被拒（儀表板重啟過，舊權杖就失效了）：收起主控台，只留唯讀狀態與說明。
+function lockConsole(){
+  CONSOLE_TOKEN = '';
+  try { sessionStorage.removeItem(TOKEN_KEY); } catch (error) { /* 忽略 */ }
+  if(consoleTimer){ clearInterval(consoleTimer); consoleTimer = null; }
+  $('console-form').hidden = true; $('console-log').hidden = true;
+  $('console-locked').hidden = false;
+}
+function upsertConsole(message, mine){
+  let row = consoleRows.get(message.seq);
+  if(!row){
+    row = document.createElement('div'); row.className = mine ? 'msg mine' : 'msg';
+    row.append(document.createElement('time'), document.createElement('div'));
+    $('console-log').append(row); consoleRows.set(message.seq, row);
+    if(consoleRows.size > 200){
+      const oldest = consoleRows.keys().next().value;
+      consoleRows.get(oldest).remove();
+      consoleRows.delete(oldest);
+    }
+  }
+  row.firstChild.textContent = clock(message.ts);
+  row.lastChild.textContent = message.text;
+}
+async function pollConsole(){
+  try {
+    const r = await consoleFetch('/api/console?since=' + consoleRev);
+    if(r.status === 403){ lockConsole(); return; }
+    if(!r.ok) return;
+    const data = await r.json(), log = $('console-log');
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+    for(const message of data.messages) upsertConsole(message, false);
+    consoleRev = Math.max(consoleRev, data.rev);
+    if(atBottom) log.scrollTop = log.scrollHeight;
+  } catch (error) { /* 下一輪再試 */ }
+}
+async function loadCommands(){
+  try {
+    const names = await (await fetch('/api/commands', {cache: 'no-store'})).json();
+    $('console-commands').replaceChildren(...names.map((name) => {
+      const option = document.createElement('option'); option.value = name; return option; }));
+  } catch (error) { /* 沒有補全也能打 */ }
+}
+function startConsole(){
+  if(!CONSOLE_TOKEN){ lockConsole(); return; }
+  if(consoleTimer) return;
+  $('console-locked').hidden = true;
+  $('console-form').hidden = false; $('console-log').hidden = false;
+  loadCommands(); pollConsole(); consoleTimer = setInterval(pollConsole, 1500);
+}
+$('console-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = $('console-input'), text = input.value.trim();
+  if(!text) return;
+  const mine = {seq: 'mine-' + Date.now(), ts: Date.now() / 1000, text: '> ' + text};
+  upsertConsole(mine, true);
+  try {
+    const r = await consoleFetch('/api/console', {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text})});
+    if(r.ok){ input.value = ''; return; }
+    if(r.status === 403){ lockConsole(); }
+    mine.text += '（沒送出去：' + (r.status === 429 ? '還有太多指令沒被讀走' : 'HTTP ' + r.status) + '）';
+  } catch (error) {
+    mine.text += '（沒送出去：連不上儀表板）';
+  }
+  upsertConsole(mine, true);
+});
 $('refresh').addEventListener('click', load);
 $('platform').addEventListener('change', event => { chosenPlatform = event.target.value; load(); });
 setInterval(() => { if($('auto').checked) load(); }, 15000);
@@ -565,6 +717,11 @@ class Handler(BaseHTTPRequestHandler):
     # `main()` 會把設定檔裡綁的位址填進來，讓刻意用主機名稱連進來的人不被擋。
     # 預設空集合＝只認 IP 字面值與 `localhost`。
     extra_allowed_hosts: frozenset = frozenset()
+
+    # The command console. `main()` opens it only when the setting is on AND the
+    # dashboard is bound to loopback, and creates this run's token then.
+    console_enabled: bool = False
+    console_token: str = ""
 
     # 已經抱怨過的 Host，有上限。攻擊者發得出無限多個請求，所以這個集合
     # **必須**封頂——否則這行診斷自己就變成灌爆 log 的管道。
@@ -599,6 +756,102 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _json(self, code: int, payload) -> None:
+        self._send(code, "application/json; charset=utf-8",
+                   json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _console_allowed(self) -> bool:
+        """The common gate of the console endpoints: switched on, right token,
+        `Origin` is this page itself. On failure it answers and returns False.
+
+        Each check stops one thing. The token stops other sites and other local
+        programs from sending to this port (the token is not in the page; it is
+        printed only once, in the dashboard's own window, see `main()`; and a
+        custom header needs a preflight, which this server never grants). `Origin`
+        is a second line for the same thing (a browser always sends it, and when it
+        does it must be `http://<Host>`). `Host` has already been checked against
+        DNS rebinding before this runs.
+        """
+        if not self.console_enabled:
+            self._json(404, {"error": "console disabled"})
+            return False
+        token = self.headers.get("X-Console-Token") or ""
+        if not (self.console_token and hmac.compare_digest(token, self.console_token)):
+            self._json(403, {"error": "bad token"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != f"http://{self.headers.get('Host', '')}":
+            self._json(403, {"error": "cross-origin"})
+            return False
+        return True
+
+    def _read_console_body(self) -> bytes | None:
+        """Read the declared request body, bounded, **before** any gate answers.
+
+        Answering a POST (a 403 for a stale token, say) and closing while its body
+        is still unread makes Windows reset the connection instead of closing it, and
+        the client then sees a network error instead of the answer -- measured: about
+        one refused request in forty. The page tells "the token was refused" (lock the
+        console, explain how to reopen it) apart from "cannot reach the dashboard" by
+        exactly that answer. `None` when the length is missing or out of range, or the
+        body does not arrive in full within `CONSOLE_BODY_READ_TIMEOUT_SEC`.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if not 0 < length <= CONSOLE_MAX_BODY_BYTES:
+            return None
+        try:
+            self.connection.settimeout(CONSOLE_BODY_READ_TIMEOUT_SEC)
+            data = self.rfile.read(length)
+        except OSError:
+            return None
+        return data if len(data) == length else None
+
+    def do_POST(self) -> None:  # noqa: N802
+        """`/api/console`: put one command into the inbox, for the `dashboard`
+        platform process (`_dashboard_transport`) to pick up."""
+        try:
+            raw_body = self._read_console_body()
+            if not self._host_is_allowed():
+                self._json(403, {"error": "host not allowed"})
+                return
+            if not self.path.startswith("/api/console"):
+                self._json(404, {"error": "not found"})
+                return
+            if not self._console_allowed():
+                return
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                self._json(415, {"error": "json only"})
+                return
+            if raw_body is None:
+                self._json(413, {"error": "bad length"})
+                return
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._json(400, {"error": "bad json"})
+                return
+            text = body.get("text") if isinstance(body, dict) else None
+            if not isinstance(text, str) or not text.strip() \
+                    or len(text.strip()) > console.MAX_REQUEST_CHARS:
+                self._json(400, {"error": "bad text"})
+                return
+            request_id = console.submit_request(text)
+            if request_id is None:
+                self._json(429, {"error": "inbox full"})
+                return
+            self._json(202, {"id": request_id})
+        except OSError:
+            raise
+        except Exception as error:  # pylint: disable=broad-except
+            print(f"dashboard: console request failed: {error!r}", file=sys.stderr)
+            try:
+                self._json(500, {"error": "console unavailable"})
+            except OSError:
+                pass
+
     def do_GET(self) -> None:  # noqa: N802
         # Anything raising out of here reaches socketserver's handle_error,
         # which dumps a traceback and drops the connection — the page then
@@ -617,6 +870,19 @@ class Handler(BaseHTTPRequestHandler):
                     build_status(wanted), ensure_ascii=False).encode("utf-8")
                 self._send(200, "application/json; charset=utf-8", data)
                 return
+            if self.path.startswith("/api/commands"):
+                self._json(200, command_names())
+                return
+            if self.path.startswith("/api/console"):
+                if not self._console_allowed():
+                    return
+                since = self.path.partition("since=")[2].split("&", 1)[0]
+                self._json(200, console.read_messages(since or 0))
+                return
+            # The page carries NO token: any local program, or another Windows
+            # account, can GET this page, so embedding it would hand it to them. The
+            # token is printed once by `main()` (the `#token=` fragment of a URL) and
+            # the page script reads it from the address bar.
             self._send(200, "text/html; charset=utf-8", HTML.encode("utf-8"))
         except OSError:
             raise  # client hung up mid-write; nothing useful to send
@@ -627,6 +893,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, "application/json; charset=utf-8", body)
             except OSError:
                 pass
+
+
+def _page_url(host: str, port: int) -> str:
+    """A URL a browser can open. An IPv6 literal needs brackets (the config may say
+    `::1` or `[::1]`)."""
+    bare = (host or "").strip().strip("[]")
+    shown = f"[{bare}]" if ":" in bare else bare
+    return f"http://{shown}:{port}/"
+
+
+def console_link(host: str, port: int, token: str) -> str:
+    """The console URL carrying the token in the fragment after `#`.
+
+    A browser never sends the fragment to the server, so it shows up in no access
+    log and no `Referer`; the page script reads it from `location.hash`, keeps it in
+    sessionStorage and removes it from the address bar.
+    """
+    return f"{_page_url(host, port)}#token={token}"
 
 
 def main() -> int:
@@ -648,8 +932,28 @@ def main() -> int:
               f"dashboard.host.", file=sys.stderr)
     configured = (host or "").strip().strip("[]").lower()
     Handler.extra_allowed_hosts = frozenset({configured} if configured else ())
+    wanted = bool(((load_bot_config().get("platforms") or {}).get("dashboard") or {})
+                  .get("enabled"))
+    Handler.console_enabled = wanted and _is_loopback(host)
+    Handler.console_token = secrets.token_urlsafe(32) if Handler.console_enabled else ""
+    if wanted and not Handler.console_enabled:
+        # The console runs host commands, and a page bound to a network is reachable
+        # by too many people; it opens on loopback only.
+        print(f"dashboard: the command console stays OFF because the dashboard is bound to "
+              f"{host!r}, not loopback.", file=sys.stderr)
     server = ThreadingHTTPServer((host, port), Handler)
-    print(f"dashboard listening on http://{host}:{port}/")
+    print(f"dashboard listening on {_page_url(host, port)}", flush=True)
+    if Handler.console_enabled:
+        # The token is printed ONLY here, ONCE, on this process's own stdout. The
+        # page does not carry it, so this is the one place to get it; no other
+        # output (stderr diagnostics, access logs) may carry it. Nothing writes this
+        # process's output into a file the bot reads and forwards to a chat platform
+        # (`/log` reads the batch log); whoever redirects it into such a file hands
+        # over the console's key. `flush`: on a pipe stdout is block-buffered, and
+        # without it this line would appear only when the program exits.
+        print(f"dashboard: command console -> {console_link(host, port, Handler.console_token)}"
+              f"  (this link grants command-console access for this run; do not share it)",
+              flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

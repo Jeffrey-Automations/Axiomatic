@@ -70,6 +70,59 @@ def test_importing_the_transport_modules_registers_them():
     assert tg.PLATFORM_NAME in cp.registered_transports()
 
 
+def _token_file_constants(path: Path) -> list[str]:
+    """模組層 `*_TOKEN_FILE = …` 的常數名（憑證檔的字面值宣告）。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [target.id for node in tree.body if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name) and target.id.endswith("_TOKEN_FILE")]
+
+
+def _platform_name_of(path: Path) -> str | None:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "PLATFORM_NAME"
+                and isinstance(node.value, ast.Constant)):
+            return node.value.value
+    return None
+
+
+def test_a_transport_without_a_token_file_is_declared_credential_free():
+    """兩個方向對帳 `_platform_runtime.CREDENTIAL_FREE_PLATFORMS` 與 transport 模組。
+
+    * 宣告了憑證檔常數的平台**不得**在免憑證清單裡：那會讓啟動器不看憑證就起它，
+      行程起來才發現讀不到 token，而症狀是一個每 5～300 秒重生一次的行程。
+    * 沒有憑證檔常數的平台**必須**在清單裡：否則啟動器永遠把它當成「憑證沒填、缺席」，
+      設定檔開了也不會起來，而那跟「沒設定」長得一模一樣。
+    * 清單裡的每個名字都要對得上一個 transport，否則就是一條永遠對不上的豁免。
+    """
+    names_with_token, names_without = set(), set()
+    for path in sorted(PKG_ROOT.glob("_*_transport.py")):
+        name = _platform_name_of(path)
+        assert name, f"{path.name} 沒有模組層的 `PLATFORM_NAME = \"…\"`"
+        (names_with_token if _token_file_constants(path) else names_without).add(name)
+    assert names_with_token and names_without, (
+        "兩邊至少各有一個（telegram 有憑證、dashboard 沒有）——少一邊這支就驗不到那個方向")
+    assert not (names_with_token & pr.CREDENTIAL_FREE_PLATFORMS), names_with_token
+    assert names_without <= pr.CREDENTIAL_FREE_PLATFORMS, names_without
+    stale = sorted(pr.CREDENTIAL_FREE_PLATFORMS - names_without)
+    assert not stale, f"`CREDENTIAL_FREE_PLATFORMS` 列著對不上任何 transport 的名字：{stale}"
+
+
+def test_a_credential_free_platform_starts_with_no_token_file(monkeypatch):
+    """設定開著就起，不問憑證檔；其他平台照舊要憑證。"""
+    monkeypatch.setattr(pr, "has_credentials", lambda name=None: False)
+    config = {"platforms": {"discord": {"enabled": True},
+                            "telegram": {"enabled": True},
+                            "dashboard": {"enabled": True}}}
+    assert pr.enabled_platforms(config) == ["dashboard"]
+    off = {"platforms": {"dashboard": {"enabled": False}}}
+    assert "dashboard" not in pr.enabled_platforms(off)
+    assert pr.needs_credentials("telegram") and not pr.needs_credentials("dashboard")
+
+
 def _capability_calls(path: Path) -> list[ast.Call]:
     return [node for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
             if isinstance(node, ast.Call)

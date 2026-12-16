@@ -78,6 +78,7 @@ transport 模組加一段設定；移除一個平台是一個 `false`。工作�
 |---|---|
 | `axiomatic/_chat_platform.py` | 介接接縫：身分映射、能力旗標、送出引數正規化、transport 註冊表 |
 | `axiomatic/_telegram_transport.py` | 其中一個平台。之後每多一個平台就多一個 `_*_transport.py` |
+| `axiomatic/_dashboard_transport.py` | 本機儀表板的指令主控台：以磁碟檔為管道的平台（`_dashboard_console.py`），也是唯一不需要憑證檔的平台 |
 | `axiomatic/_platform_runtime.py` | 這個行程服務哪一個平台，以及它自己的狀態、鎖與記錄檔放在哪 |
 
 **指令主體**（模組名是歷史遺留，它並不綁任何平台）
@@ -263,6 +264,22 @@ py -3 run_batch.py
 
 編輯佇列不受影響：佇列本來就在磁碟上，從哪個平台編都一樣有效。只有「誰監督批次」
 這一件事認鎖。
+
+### 儀表板的指令主控台
+
+本機儀表板（`py -3 axiomatic/dashboard_server.py`）可以多一個指令主控台：直接打斜線指令
+（有補全）或問問題，回覆出現在同一頁。主控台本身是一個平台，叫 `dashboard`，所以它跟其他
+平台一樣跑在自己的行程裡（`start_platforms.py` 會替它起
+`start_discord_bot.py --platform dashboard`）。它**不需要憑證檔**，因為它不連任何外部服務：
+儀表板與那個行程只透過 `state/dashboard/` 底下的檔案溝通。預設關著；要打開，在
+`bot_config.json` 把 `platforms.dashboard.enabled` 設成 `true`，並把 `"local"` 列進
+`platforms.dashboard.owner_user_ids`（沒列的話，主機控制指令在主控台上一律拒絕），然後跑
+`start_platforms.py` 並重啟儀表板。只有儀表板綁在 loopback 時主控台才會開。詳見
+[`docs/platforms.md`](docs/platforms.md)。
+
+主控台要用儀表板啟動時印在它自己視窗裡的連結（`http://127.0.0.1:8765/#token=…`）開頁面才會
+出現；不帶 `#token=` 的網址只看得到唯讀狀態。權杖不在頁面裡、每次啟動儀表板都會換，那個連結
+就是主控台的鑰匙，不要分享。
 
 ### 只偵測與更新狀態
 
@@ -590,7 +607,7 @@ py -3 start_platforms.py --list   # 哪些會起來、為什麼
 | [`docs/setup.md`](docs/setup.md) | 第一次安裝的逐步說明 |
 | [`docs/config.md`](docs/config.md) | 每一個設定鍵 |
 | [`docs/platforms.md`](docs/platforms.md) | 在沒有斜線選單的平台上執行 |
-| [`docs/dashboard.md`](docs/dashboard.md) | 本機唯讀狀態儀表板 |
+| [`docs/dashboard.md`](docs/dashboard.md) | 本機狀態儀表板與可選的指令主控台 |
 | [`docs/desktop.md`](docs/desktop.md) | 桌面自動化（滑鼠鍵盤、視窗、截圖、定位）與巨集語法 |
 | [`docs/dorossi.md`](docs/dorossi.md) | Dorossi 問答、工作階段、自走任務與用量上限 |
 | [`docs/workflow.md`](docs/workflow.md) | 配對規則、fallback、終止標記 |

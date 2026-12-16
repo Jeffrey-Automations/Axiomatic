@@ -283,7 +283,7 @@ bot runtime 設定，**啟動時讀一次**，改了要 `/sys restart` 才生效
   讀回它解析成哪一個完整模型，讀到就把子行程收掉——所以**一次檢查不消耗任何額度**，
   約十秒。結果寫進執行期的模型目錄檔，載入時併回內建的模型表，`/dorossi model`
   因此會自己跟上新模型。公告只講別名
-- `dashboard` — 本機唯讀狀態儀表板的位址（見 {doc}`dashboard`）
+- `dashboard` — 本機狀態儀表板的位址（見 {doc}`dashboard`；它的指令主控台開關在 `platforms.dashboard`）
 - `webrunner_supervisor` — 批次子行程的監督參數，bot 的 `/run` 監督與
   `start_webrunner.py` 共用同一組（見下面的巢狀區段）
 - `dorossi_*` — Dorossi 問答功能的整組設定，逐鍵說明見下面的「Dorossi」一節
@@ -365,6 +365,8 @@ bot runtime 設定，**啟動時讀一次**，改了要 `/sys restart` 才生效
 | `platforms.telegram.owner_user_ids` | `[]` | **這個平台上**的擁有者使用者 ID（字串陣列）。`owner_user_id` 是另一個平台上的 ID，在這裡不成立，所以要各自列。空清單 = 這個平台上沒有人過得了主機控制閘 |
 | `platforms.telegram.allowed_chat_ids` | `[]` | 這個平台的「設定對話」ID（字串陣列）。等同上面的 `channel_id`：非擁有者只能在這些對話裡下指令，其餘一律安靜忽略。空清單 = 只有擁有者用得到 |
 | `platforms.telegram.poll_timeout_sec` | `30` | 長輪詢一次等多久（秒）。必須大於 0；要關掉請用 `enabled` |
+| `platforms.dashboard.enabled` | `false` | 本機儀表板的指令主控台總開關。它不需要憑證檔，開著 `start_platforms.py` 就會起它的行程；儀表板沒有綁在 loopback 時主控台也不會開（見 {doc}`dashboard`） |
+| `platforms.dashboard.owner_user_ids` | `[]` | 主控台的發話者 id 固定是 `local`；列了它才算擁有者，主機控制指令才用得了 |
 
 憑證放在 repo 根目錄的 `<平台>_bot_token.md`（範本是 `telegram_bot_token.example.md`）。
 這些檔案跟 `discord_bot_token.md` 一樣**不進版本庫**（`.gitignore`）；空檔案＝沒設定，

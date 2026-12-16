@@ -88,6 +88,7 @@
 |---|---|
 | `axiomatic/_chat_platform.py` | アダプタの継ぎ目：ID マッピング、能力フラグ、送信引数の正規化、transport レジストリ |
 | `axiomatic/_telegram_transport.py` | プラットフォームの 1 つ。増やすたびに `_*_transport.py` が 1 本増えます |
+| `axiomatic/_dashboard_transport.py` | ローカルダッシュボードのコマンドコンソール。ディスク上のファイルを経路にするプラットフォーム（`_dashboard_console.py`）で、トークンファイルが要らない唯一のものです |
 | `axiomatic/_platform_runtime.py` | このプロセスがどのプラットフォーム担当か、自分の状態・ロック・ログがどこにあるか |
 
 **コマンド本体**（モジュール名は歴史的なもので、特定プラットフォーム専用ではありません）
@@ -284,6 +285,25 @@ py -3 run_batch.py
 キューの編集には影響しません。キューはディスク上にあるので、どのプラット
 フォームから編集しても有効です。ロックが決めるのは「誰がバッチを監視するか」
 だけです。
+
+### ダッシュボードのコマンドコンソール
+
+ローカルダッシュボード（`py -3 axiomatic/dashboard_server.py`）にはコマンドコンソールを
+付けられます。スラッシュコマンド（補完あり）や質問を入力すると、返信が同じページに表示されます。
+コンソールはそれ自体が `dashboard` という 1 つのプラットフォームなので、他のプラットフォームと
+同じく専用のプロセスで動きます（`start_platforms.py` が `start_discord_bot.py --platform dashboard`
+を起動します）。外部サービスに一切つながらないため、**トークンファイルは不要**です。
+ダッシュボードとそのプロセスは `state/dashboard/` 以下のファイルだけでやり取りします。既定では
+オフです。オンにするには `bot_config.json` で `platforms.dashboard.enabled` を `true` にし、
+`platforms.dashboard.owner_user_ids` に `"local"` を加えてください（加えないとホスト操作コマンドは
+コンソールから拒否されます）。その後 `start_platforms.py` を実行し、ダッシュボードを再起動します。
+コンソールが開くのはダッシュボードが loopback にバインドされているときだけです。詳しくは
+[`docs/platforms.md`](docs/platforms.md) を参照してください。
+
+コンソールは、ダッシュボードが起動時に自分のウィンドウへ表示するリンク
+（`http://127.0.0.1:8765/#token=…`）でページを開いたときだけ現れます。`#token=` の無い URL では
+読み取り専用の状態しか見えません。トークンはページに含まれず、ダッシュボードを起動するたびに
+変わります。このリンクがコンソールの鍵なので、共有しないでください。
 
 ### 状態の検出と更新のみ
 
@@ -649,7 +669,7 @@ py -3 start_platforms.py --list   # どれが起動するか、その理由
 | [`docs/setup.md`](docs/setup.md) | 初回インストールの手順 |
 | [`docs/config.md`](docs/config.md) | すべての設定キー |
 | [`docs/platforms.md`](docs/platforms.md) | スラッシュメニューが無いプラットフォームでの運用 |
-| [`docs/dashboard.md`](docs/dashboard.md) | ローカルの読み取り専用ステータスダッシュボード |
+| [`docs/dashboard.md`](docs/dashboard.md) | ローカルのステータスダッシュボードと任意のコマンドコンソール |
 | [`docs/desktop.md`](docs/desktop.md) | デスクトップ自動化（マウス・キーボード、ウィンドウ、画面、位置特定）とマクロ構文 |
 | [`docs/dorossi.md`](docs/dorossi.md) | Dorossi の質問、セッション、自律タスク、使用量上限 |
 | [`docs/workflow.md`](docs/workflow.md) | ペアリング規則、フォールバック、停止マーカー |

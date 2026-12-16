@@ -23,6 +23,17 @@
    的 transport 模組裡都有一行真正的字面值常數（`TELEGRAM_TOKEN_FILE` 等），
    分類仍然由那一行負責。新增平台時**那一行不能省**。
 
+   **One deliberate exception: a platform with no outside account.** The local
+   dashboard's command console (`_dashboard_transport`) talks to nobody but the
+   dashboard process on this machine, through files on disk, so there is no
+   credential to fill in. Its only switch is `platforms.<name>.enabled`. Such a
+   platform is listed in `CREDENTIAL_FREE_PLATFORMS`; for it the launcher skips the
+   credential check, and its transport module has no token-file constant to
+   classify. Without the list the console could never start (no token file means
+   "absent"), and inventing an empty token file for it would be a credential file
+   that holds nothing. `test_platform_transports` reconciles the list with the
+   transport modules in both directions.
+
 ## 這個模組刻意不做的事
 
 它**不 import** `discord_bot`（那會是循環）、不 import 任何 `webrunner_*`，也不讀
@@ -139,6 +150,17 @@ def token_file(platform: str | None = None) -> Path:
     return PROJECT_ROOT / f"{normalise_platform(platform)}_bot_token.md"
 
 
+# Platforms that run without a credential file: see point 3 of the module
+# docstring. Keep this to platforms that reach no outside service at all; anything
+# that logs into an account needs its `<name>_bot_token.md` like every other one.
+CREDENTIAL_FREE_PLATFORMS = frozenset({"dashboard"})
+
+
+def needs_credentials(platform: str | None = None) -> bool:
+    """Whether this platform needs its `<platform>_bot_token.md` filled in to start."""
+    return normalise_platform(platform) not in CREDENTIAL_FREE_PLATFORMS
+
+
 def has_credentials(platform: str | None = None) -> bool:
     """這個平台的憑證檔存在而且不是空的。讀不到一律當成「沒設定」。"""
     try:
@@ -187,7 +209,8 @@ def platform_survey(config: dict | None, *, require_credentials: bool = True
         if not platform_enabled(config, name):
             rows.append((name, False,
                          f"設定檔裡關著（platforms.{name}.enabled）"))
-        elif require_credentials and not has_credentials(name):
+        elif (require_credentials and needs_credentials(name)
+              and not has_credentials(name)):
             rows.append((name, False,
                          f"憑證檔 {name}_bot_token.md 不存在或是空的"))
         else:

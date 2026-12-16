@@ -721,7 +721,76 @@ def test_the_query_string_reaches_build_status(monkeypatch):
     assert seen == ["telegram"]
 
 
-def test_the_page_has_a_platform_switcher_and_no_unported_console():
+def test_the_page_has_a_platform_switcher_and_a_hidden_console():
     assert '<select id="platform"' in ds.HTML
     assert "encodeURIComponent(chosenPlatform)" in ds.HTML
-    assert 'id="console"' not in ds.HTML and "JeffreyRPA" not in ds.HTML
+    # 主控台區塊預設藏著，只在 `/api/status` 說主控台開著時才出現。
+    assert '<section class="wide" id="console" hidden>' in ds.HTML
+    assert "JeffreyRPA" not in ds.HTML
+
+
+class _FakeDashboardServer:
+    """`ThreadingHTTPServer` 的替身：記下綁在哪裡、交給哪個 handler，`serve_forever`
+    直接模擬 Ctrl+C，確認 `main()` 走得完收尾那一段。"""
+
+    last = None
+
+    def __init__(self, address, handler):
+        self.address = address
+        self.handler = handler
+        self.closed = False
+        _FakeDashboardServer.last = self
+
+    def serve_forever(self):
+        raise KeyboardInterrupt
+
+    def server_close(self):
+        self.closed = True
+
+
+def _run_main_with_console(monkeypatch, host, enabled=True):
+    monkeypatch.setattr(ds, "load_bot_config", lambda: {
+        "dashboard": {"host": host, "port": 9876},
+        "platforms": {"dashboard": {"enabled": enabled}}})
+    monkeypatch.setattr(ds, "ThreadingHTTPServer", _FakeDashboardServer)
+    for name in ("extra_allowed_hosts", "console_enabled", "console_token"):
+        monkeypatch.setattr(ds.Handler, name, getattr(ds.Handler, name))
+    assert ds.main() == 0
+
+
+@pytest.mark.parametrize("host, shown", [
+    ("127.0.0.1", "127.0.0.1"),
+    ("::1", "[::1]"),
+    ("[::1]", "[::1]"),
+])
+def test_startup_prints_the_console_link_with_the_token_in_the_fragment(
+        monkeypatch, capsys, host, shown):
+    """權杖不在頁面裡，啟動時在 stdout 印**一次**帶權杖的網址，權杖放在 `#` 之後（片段不會送給
+    伺服器，所以不進存取紀錄、不進 Referer）。stderr 一個字都不能帶。"""
+    _run_main_with_console(monkeypatch, host)
+    token = ds.Handler.console_token
+    assert ds.Handler.console_enabled and len(token) >= 32
+    captured = capsys.readouterr()
+    assert token not in captured.err
+    assert captured.out.count(token) == 1, captured.out
+    line = next(ln for ln in captured.out.splitlines() if token in ln)
+    url = re.search(r"http://\S+", line).group(0)
+    assert url == f"http://{shown}:9876/#token={token}", url
+    assert "do not share" in line, "啟動那行要說這個連結等同主控台的鑰匙"
+
+
+def test_no_link_is_printed_when_the_console_stays_off(monkeypatch, capsys):
+    """綁在 loopback 以外主控台不開，也就沒有權杖、沒有連結。"""
+    _run_main_with_console(monkeypatch, "0.0.0.0")
+    assert not ds.Handler.console_enabled and ds.Handler.console_token == ""
+    captured = capsys.readouterr()
+    assert "#token=" not in captured.out + captured.err
+    assert "console stays OFF" in captured.err
+
+
+def test_the_console_is_off_unless_the_setting_is_on(monkeypatch, capsys):
+    """預設關：設定沒開時連 loopback 也不開、不產生權杖，而且不吵。"""
+    _run_main_with_console(monkeypatch, "127.0.0.1", enabled=False)
+    assert not ds.Handler.console_enabled and ds.Handler.console_token == ""
+    captured = capsys.readouterr()
+    assert "#token=" not in captured.out and "console" not in captured.err

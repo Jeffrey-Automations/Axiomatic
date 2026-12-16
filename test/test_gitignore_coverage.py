@@ -177,6 +177,11 @@ _IGNORED_RUNTIME = frozenset({
     "dorossi_session.json",
     "dorossi_usage.ndjson",
     "dorossi_workspace",
+    # The dashboard command console: one file per inbound command (deleted once read)
+    # and the reply file (rewritten atomically). Both live under `state/dashboard/`;
+    # these are the base names the AST sees inside `_console_file(PROJECT_ROOT / ...)`.
+    "dashboard_console_in",
+    "dashboard_console_out.json",
     "events.ndjson",
     "favorites.json",                # 使用者的收藏，本機資料
     "generate_history.ndjson",
@@ -599,10 +604,15 @@ def test_the_name_set_does_not_depend_on_where_the_module_lives():
         "`gen_command_docs.py` 的 `REPO_ROOT / \"commands\"` 又掃不到了")
     assert "gen_command_docs.py" in wide["commands"]
 
+    # The comparison must land on **that one module**, not the whole name:
+    # `dashboard_server.py` also reads `commands.json` through
+    # `PROJECT_ROOT / "commands"` (for the command console's completion), which the
+    # old name set does see. What it still cannot see is `gen_command_docs.py`'s
+    # `REPO_ROOT` line, and that is what this test has to prove.
     narrow = _root_literals(names=_LEGACY_PKG_ROOT_NAMES)
-    assert "commands" not in narrow, (
-        "用舊的名字集合竟然也掃得到——那這支測試證明不了任何事，"
-        "去確認 `_LEGACY_PKG_ROOT_NAMES` 還是不是舊的那一組。")
+    assert "gen_command_docs.py" not in narrow.get("commands", set()), (
+        "用舊的名字集合竟然也掃得到 `gen_command_docs.py` 那一行——那這支測試證明不了"
+        "任何事，去確認 `_LEGACY_PKG_ROOT_NAMES` 還是不是舊的那一組。")
 
 
 def test_the_scope_pin_reproduces_what_the_old_hardcoded_list_missed():

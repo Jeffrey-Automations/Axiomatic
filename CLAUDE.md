@@ -193,7 +193,12 @@ that would be circular.)
 `_chat_platform` is the adapter seam for chat platforms (identity mapping,
 capability flags, outbound-argument normalisation, the transport registry) and
 `_telegram_transport` is the first platform wired onto it; every further
-platform adds one more `_*_transport.py`. `_platform_runtime` is the
+platform adds one more `_*_transport.py`. `_dashboard_transport` is the local
+dashboard's command console: a platform whose pipe is files on disk
+(`_dashboard_console`, read by both the dashboard and that platform's process),
+and the one platform with no credential file —
+`_platform_runtime.CREDENTIAL_FREE_PLATFORMS`, reconciled against the transport
+modules by `test_platform_transports`. `_platform_runtime` is the
 per-platform process identity (which platform this process serves, and where its
 own state, lock and log live). Three things are hard rules: they MUST NOT import
 `discord_bot` ("what to do with a received message" is a callback the bot
@@ -755,7 +760,8 @@ truncate-then-write. Enforced by `test/test_atomic_writes.py`.
 `SINGLE_IMAGE_REQUEST_FILE`, `EVENTS_FILE`, `AUDIT_FILE`, `FAVORITES_FILE`,
 `RECENT_IMAGE_MSGS_FILE`, `SCHEDULED_RUN_FILE`, `NETWORK_RESUME_FILE`,
 `DOROSSI_MODEL_CATALOG_FILE`, `DOROSSI_QUEUE_FILE`,
-`BOT_GENERATION_SELECTION_FILE`, `BATCH_GENERATION_SELECTION_FILE`.
+`BOT_GENERATION_SELECTION_FILE`, `BATCH_GENERATION_SELECTION_FILE`,
+`CONSOLE_OUTBOX_FILE`.
 Adding a cross-process file
 means adding it here **and** to `test_atomic_writes._CROSS_PROCESS_CONSTANTS`;
 the two are reconciled in both directions, so editing one alone goes red. The extractor keys off the literal heading above and reads the

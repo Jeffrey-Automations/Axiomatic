@@ -41,7 +41,7 @@
 | `axiomatic/_webrunner_shared.py` | 瀏覽器流程核心，不 import 任何 driver：DOM 操作、佇列 I/O、輸出資料夾分配、產圖迴圈、單圖服務、`run_batch` |
 | `axiomatic/_generation_config.py`、`axiomatic/_batch_config.py`、`_bot_config.py`、`_queue_consume.py`、`_run_progress.py`、`_supervisor.py`、`_chrome_slot.py`、`_code_fingerprint.py`、`_warn_dedup.py`、`_process_job.py`、`_webrunner_location.py`、`_shared_files.py` | 無狀態的共用模組：設定載入、佇列消耗決策、續跑檢查點、退避與單一實例鎖、跨行程瀏覽器槽鎖、程式碼指紋、警告去重、跨行程檔案鎖與原子寫入（`file_lock`／`atomic_text`／`replace_retry`）（允許當第三通道的完整清單以 `CLAUDE.md`「Module boundaries」為準） |
 | `axiomatic/_process_control.py`、`_gui_control.py`、`_external_apis.py`、`_help_strings.py`、`_bot_prompts.py`、`dorossi_backend.py`、`_dorossi_gemini.py`、`presence_probe.py`、`discord_rpc.py`、`_resource_report.py`、`_reply_card.py`、`_reply_pager.py`、`_reply_confirm.py`、`_deepseek_chat.py` | bot 專屬模組：行程探查與終止、桌面自動化門面、外部圖庫／web API、說明文字資料、外部化 prompt 載入、Dorossi 後端與工作階段、Gemini CLI 串流與用量解析、本機狀態探測、本機 Rich Presence、依角色分組的行程數與資源占用（`/proc usage`，只讀作業系統行程表，只回數字與角色代號、不組送出字串）、回覆的卡片原語與分頁回覆（見 §4「回覆版面」）、獨立的單輪公開聊天與附圖驗證（見 §4「公開聊天」） |
-| `axiomatic/_chat_platform.py`、`_telegram_transport.py`、`_platform_runtime.py` | bot 專屬的對話平台層：介接接縫（身分映射、能力旗標——含 `slash_commands` 與 `buttons`，每個 transport 都明寫——、送出引數正規化與嵌入訊息攤平、沒有斜線選單時的指令提示改寫、transport 註冊表）、逐平台 transport（一個平台一個 `_*_transport.py`）、行程的平台身分與它自己的狀態／鎖／記錄檔位置 |
+| `axiomatic/_chat_platform.py`、`_telegram_transport.py`、`_dashboard_transport.py`、`_dashboard_console.py`、`_platform_runtime.py` | bot 專屬的對話平台層：介接接縫（身分映射、能力旗標——含 `slash_commands` 與 `buttons`，每個 transport 都明寫——、送出引數正規化與嵌入訊息攤平、沒有斜線選單時的指令提示改寫、transport 註冊表）、逐平台 transport（一個平台一個 `_*_transport.py`；`dashboard` 是本機儀表板的指令主控台，管道是磁碟檔，契約在 `_dashboard_console`，儀表板與那個平台的行程都讀它）、行程的平台身分與它自己的狀態／鎖／記錄檔位置（含不需要憑證檔的平台清單 `CREDENTIAL_FREE_PLATFORMS`） |
 | `start_platforms.py`、`start_discord_bot.py`、`start_webrunner.py`、`run_batch.py`、`install_autostart.py`、`wake_autostart.py` | repo 根目錄的啟動器：把每個開著的平台各起一個受監督行程、單一平台的監督迴圈（`--platform`）、批次監督迴圈、一鍵批次入口、Windows 工作排程器自動啟動的註冊與手動叫醒 |
 | `axiomatic/verify_*.py`、`dashboard_server.py` | 手動驗證腳本（瀏覽器、外部 API、額度對話框、後端 CLI）與本機狀態儀表板與指令主控台 |
 | `axiomatic/gen_command_docs.py`、`audit_dependencies.py`、`audit_simplified_chars.py`、`mutation_harness.py` | 文件產生、相依與字形稽核、變異測試骨架 |
@@ -87,7 +87,7 @@
 ## 4. 主要流程
 
 0. **一個平台一個行程**：`start_platforms.py` 讀 `bot_config.json` → 對每個「開著且填了憑證」
-   的平台各 spawn 一支 `start_discord_bot.py --platform <名稱>` → 那支取**逐平台**的監督者
+   （`CREDENTIAL_FREE_PLATFORMS` 裡的平台只看開關）的平台各 spawn 一支 `start_discord_bot.py --platform <名稱>` → 那支取**逐平台**的監督者
    實例鎖、把輸出 tee 進 `state/<平台>/`，再 spawn `discord_bot.py --platform <名稱>` →
    bot 取逐平台的本體實例鎖，所有自己的狀態檔都落在 `state/<平台>/<平台>.<檔名>`。
    平台之間沒有共用的可變狀態，所以不需要跨行程鎖；一個平台崩潰或重啟不影響其他平台。
@@ -172,6 +172,16 @@
    依序送出（上限 `MAX_PAGES`，截掉的頁數寫在最後一頁）。沒有嵌入訊息的平台由
    `_chat_platform.flatten_embed` 把同一張卡片攤成「標題／描述／名稱: 值／頁尾」，不另寫文字版。
    兩個模組都不 import `discord_bot`；送出那一步由呼叫端注入。
+5. **儀表板的指令主控台**：`dashboard` 是一個不需要憑證檔的平台（`_platform_runtime.CREDENTIAL_FREE_PLATFORMS`），
+   開著時 `start_platforms.py` 照常替它起一個 transport-only 行程。頁面 → `dashboard_server` 的
+   `POST /api/console`（`Host` 擋 DNS rebinding、每次啟動產生的權杖、`Origin`、JSON 四道關卡；只在綁
+   loopback 時開）→ `_dashboard_console.submit_request` 在 `state/dashboard/` 的收件夾一則一檔原子寫入 →
+   `dashboard` 行程的 `DashboardTransport.run` 輪詢讀走並刪除 → 斜線寫法換成一對一的文字指令 →
+   `dispatch_external_message`（身分由 `resolve_identity` 對 `platforms.dashboard.owner_user_ids` 判，發話者是
+   `local`）→ 回覆經 `append_message`／`revise_message` 寫進寄件檔（`CONSOLE_OUTBOX_FILE`，跨行程檔案鎖＋原子
+   重寫，每則帶 `rev`）→ 頁面帶著看過的 `rev` 輪詢 `GET /api/console`。兩個檔的路徑明指 `dashboard` 平台，
+   不跟著儀表板行程自己的 `--platform` 走。權杖**不在頁面裡**：只在儀表板啟動時於 stdout 印一次
+   `http://<位址>:<埠>/#token=<權杖>`，頁面從 `location.hash` 讀進 sessionStorage 再從網址列拿掉。
 
 ## 5. 擴充點
 
@@ -183,7 +193,7 @@
 | DOM／產圖行為 | 共用的放 `axiomatic/_webrunner_shared.py`；driver 專屬的兩個變體都要改 |
 | 跨行程檔案 | 原子寫入，並同時加進 `CLAUDE.md` 原子寫入清單與 `test/test_atomic_writes.py` 的 `_CROSS_PROCESS_CONSTANTS`；新的根目錄檔案要分類為追蹤的專案資產或 gitignored 的執行期產物（`test/test_gitignore_coverage.py`） |
 | 外部 API | `axiomatic/_external_apis.py`（唯一外送出口 `_http_json`，由 `_http_get_json`／`_http_post_json` 呼叫）＋ `axiomatic/verify_external_apis.py` |
-| 對話平台 | 新增 `axiomatic/_<平台>_transport.py`，列進 `_chat_platform.TRANSPORT_MODULES`，在 `_bot_config` 的 `_DEFAULT_PLATFORMS` / `_PLATFORM_COERCERS` 各加一列，憑證檔照 `<平台>_bot_token.md` 的約定命名（連同範本與 `.gitignore`、`test_gitignore_coverage._IGNORED_RUNTIME`），並在 `docs/platforms.md` 寫使用說明。要讓延後的回報（`/run in`、斷網接續、排程回報）回到原對話，transport 要實作 `conversation_for(platform_chat_id)`；送不出去時丟 `_chat_platform.DeliveryFailed`，連線恢復時呼叫 `TransportContext.on_recovered`，擁有者的回覆才會先留著、之後補送 |
+| 對話平台 | 新增 `axiomatic/_<平台>_transport.py`，列進 `_chat_platform.TRANSPORT_MODULES`，在 `_bot_config` 的 `_DEFAULT_PLATFORMS` / `_PLATFORM_COERCERS` 各加一列，憑證檔照 `<平台>_bot_token.md` 的約定命名（連同範本與 `.gitignore`、`test_gitignore_coverage._IGNORED_RUNTIME`；不連任何外部帳號的平台改列進 `_platform_runtime.CREDENTIAL_FREE_PLATFORMS`，`test_platform_transports` 兩向對帳），並在 `docs/platforms.md` 寫使用說明。要讓延後的回報（`/run in`、斷網接續、排程回報）回到原對話，transport 要實作 `conversation_for(platform_chat_id)`；送不出去時丟 `_chat_platform.DeliveryFailed`，連線恢復時呼叫 `TransportContext.on_recovered`，擁有者的回覆才會先留著、之後補送 |
 | 使用者說明（README） | 四份 README 一起改：章節用 `<!-- section: <key> -->` 標記對齊，指令表四份逐字相同，切換器四份互連；數字引用在 `test_docs_sync._README_NUMBER_PATTERNS` 每種語言各一組。簡體與日文那兩份整份豁免語言守門，名單同時列在 `test_language._NON_TRADITIONAL_MARKDOWN` 與 `audit_simplified_chars.DELIBERATE_FILES`（兩向對帳） |
 | 桌面控制功能 | `axiomatic/_gui_control.py`，錯誤以泛用訊息的 `GuiError` 拋出 |
 | 狀態類回覆／長清單 | 用 `_reply_card.card(...)` 組卡片（不自己挑顏色、不自己處理長度上限）；超過一張卡片就交給 `_reply_pager.send_paged`，**不要自己傳 `view=`**——transport 會安靜地丟掉不認得的引數，使用者只看得到第一頁。翻頁按鈕之外的按鈕（會做事的那種）要在 callback 裡重新套擁有者閘與角色閘，因為元件互動不經 `tree.interaction_check` |

@@ -181,9 +181,22 @@ _DEFAULT_PLATFORM_DISCORD: dict = {
     "enabled": True,
 }
 
+# The local dashboard's command console (`_dashboard_transport`). It has no
+# credential file (see `_platform_runtime.CREDENTIAL_FREE_PLATFORMS`), so this
+# switch alone decides whether its process starts.
+#   enabled ──────── master switch, off by default. The dashboard also keeps the
+#                    console closed unless it is bound to loopback.
+#   owner_user_ids ─ the console's only sender id is `"local"`; it is the owner
+#                    only when listed here (not by default: fail-closed).
+_DEFAULT_PLATFORM_DASHBOARD: dict = {
+    "enabled": False,
+    "owner_user_ids": [],
+}
+
 _DEFAULT_PLATFORMS: dict = {
     "discord": _DEFAULT_PLATFORM_DISCORD,
     "telegram": _DEFAULT_PLATFORM_TELEGRAM,
+    "dashboard": _DEFAULT_PLATFORM_DASHBOARD,
 }
 
 
@@ -1057,9 +1070,16 @@ _DISCORD_PLATFORM_COERCERS: dict = {
     "enabled": (_coerce_bool, {}),
 }
 
+_DASHBOARD_PLATFORM_COERCERS: dict = {
+    "enabled": (_coerce_bool, {}),
+    "owner_user_ids": (
+        _coerce_str_list, {"label": "platforms.dashboard.owner_user_ids"}),
+}
+
 _PLATFORM_COERCERS: dict = {
     "discord": (_DISCORD_PLATFORM_COERCERS, _DEFAULT_PLATFORM_DISCORD),
     "telegram": (_TELEGRAM_COERCERS, _DEFAULT_PLATFORM_TELEGRAM),
+    "dashboard": (_DASHBOARD_PLATFORM_COERCERS, _DEFAULT_PLATFORM_DASHBOARD),
 }
 
 # Nested sections (each with its own coercer) and int-list keys

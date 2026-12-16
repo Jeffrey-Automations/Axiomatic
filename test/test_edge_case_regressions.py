@@ -19,6 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "axiomatic"))
 
+import _dashboard_console as dc  # noqa: E402
 import _queue_consume as qc  # noqa: E402
 import _run_progress as rp  # noqa: E402
 import _supervisor as sup  # noqa: E402
@@ -455,6 +456,35 @@ def test_single_instance_lock_degrades_gracefully_on_non_contention_oserror(
     lock = sup.acquire_single_instance_lock(lock_file)
     assert lock is not None and lock.degraded is True
     lock.release()
+
+
+def test_concurrent_dashboard_console_append_must_preserve_all_messages(
+    tmp_path, monkeypatch
+):
+    """兩個執行緒同時呼叫 append_message，兩筆訊息都必須保存且 seq 不得重複。"""
+    outbox = tmp_path / "dashboard_console_out.json"
+    barrier = threading.Barrier(2, timeout=2.0)
+    seqs = []
+    errors = []
+
+    def _worker(label):
+        try:
+            barrier.wait()
+            seqs.append(dc.append_message(label, outbox=outbox))
+        except Exception as exc:  # pylint: disable=broad-except
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=("msg-A",))
+    t2 = threading.Thread(target=_worker, args=("msg-B",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not errors
+    assert all(s is not None for s in seqs) and len(set(seqs)) == 2
+    msgs = dc.read_messages(outbox=outbox)["messages"]
+    assert {m["text"] for m in msgs} == {"msg-A", "msg-B"}
 
 
 def test_pause_after_current_must_not_resurrect_after_concurrent_resume(

@@ -65,7 +65,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping
 # `_*_transport.py` files on disk against this list in both directions: an extra
 # file not listed here means **that whole platform silently does not exist**,
 # which looks exactly like "not configured, so not enabled".
-TRANSPORT_MODULES: tuple[str, ...] = ("_telegram_transport",)
+TRANSPORT_MODULES: tuple[str, ...] = ("_telegram_transport", "_dashboard_transport")
 
 
 class UnsupportedOperation(RuntimeError):

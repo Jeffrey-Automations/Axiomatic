@@ -78,6 +78,7 @@ transport 模块加一段配置；移除一个平台就是一个 `false`。工�
 |---|---|
 | `axiomatic/_chat_platform.py` | 适配层接缝：身份映射、能力标志、发送参数归一化、transport 注册表 |
 | `axiomatic/_telegram_transport.py` | 其中一个平台。之后每多一个平台就多一个 `_*_transport.py` |
+| `axiomatic/_dashboard_transport.py` | 本机仪表板的命令控制台：以磁盘文件为管道的平台（`_dashboard_console.py`），也是唯一不需要凭据文件的平台 |
 | `axiomatic/_platform_runtime.py` | 这个进程服务哪一个平台，以及它自己的状态、锁与日志放在哪 |
 
 **命令主体**（模块名是历史遗留，它并不绑任何平台）
@@ -263,6 +264,22 @@ py -3 run_batch.py
 
 编辑队列不受影响：队列本来就在磁盘上，从哪个平台编都一样有效。只有「谁监督批处理」
 这一件事认锁。
+
+### 仪表板的命令控制台
+
+本机仪表板（`py -3 axiomatic/dashboard_server.py`）可以多一个命令控制台：直接输入斜杠命令
+（有补全）或提问，回复显示在同一页。控制台本身是一个平台，叫 `dashboard`，所以它和其他
+平台一样运行在自己的进程里（`start_platforms.py` 会替它启动
+`start_discord_bot.py --platform dashboard`）。它**不需要凭据文件**，因为它不连接任何外部服务：
+仪表板与那个进程只通过 `state/dashboard/` 下的文件沟通。默认关闭；要打开，在
+`bot_config.json` 把 `platforms.dashboard.enabled` 设为 `true`，并把 `"local"` 列进
+`platforms.dashboard.owner_user_ids`（没列的话，主机控制命令在控制台上一律拒绝），然后运行
+`start_platforms.py` 并重启仪表板。只有仪表板绑定在 loopback 时控制台才会打开。详见
+[`docs/platforms.md`](docs/platforms.md)。
+
+控制台要用仪表板启动时打印在它自己窗口里的链接（`http://127.0.0.1:8765/#token=…`）打开页面
+才会出现；不带 `#token=` 的网址只能看到只读状态。令牌不在页面里、每次启动仪表板都会更换，
+那个链接就是控制台的钥匙，不要分享。
 
 ### 仅检测与更新状态
 
@@ -590,7 +607,7 @@ py -3 start_platforms.py --list   # 哪些会起来、为什么
 | [`docs/setup.md`](docs/setup.md) | 第一次安装的逐步说明 |
 | [`docs/config.md`](docs/config.md) | 每一个配置键 |
 | [`docs/platforms.md`](docs/platforms.md) | 在没有斜杠菜单的平台上运行 |
-| [`docs/dashboard.md`](docs/dashboard.md) | 本机只读状态仪表板 |
+| [`docs/dashboard.md`](docs/dashboard.md) | 本机状态仪表板与可选的命令控制台 |
 | [`docs/desktop.md`](docs/desktop.md) | 桌面自动化（鼠标键盘、窗口、截图、定位）与宏语法 |
 | [`docs/dorossi.md`](docs/dorossi.md) | Dorossi 问答、会话、自走任务与用量上限 |
 | [`docs/workflow.md`](docs/workflow.md) | 配对规则、fallback、终止标记 |

@@ -54,6 +54,11 @@ _CROSS_PROCESS_CONSTANTS = {
     # 監督者會安靜退回預設那一套——使用者指定的版本沒有生效，而批次照常產圖，只是產錯
     # 了版本。
     "BOT_GENERATION_SELECTION_FILE", "BATCH_GENERATION_SELECTION_FILE",
+    # The dashboard command console's replies: the `dashboard` platform process
+    # writes it, the dashboard polls it, so it really is cross-process. A half-written
+    # one reads as empty and the whole reply history vanishes from the page. Inbound
+    # commands are one file each and are not on this list.
+    "CONSOLE_OUTBOX_FILE",
 }
 
 # 允許的寫入方式（同目錄 temp → os.replace 的各家實作）。
