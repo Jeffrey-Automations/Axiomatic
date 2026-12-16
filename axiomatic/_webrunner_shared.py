@@ -64,6 +64,7 @@ import _code_fingerprint  # permitted passive shared module (startup code finger
 from _supervisor import (  # noqa: E402
     RC_GENERATION_BLOCKED,
     RC_PROFILE_CHANGED,
+    RC_QUEUE_REORDERED,
     RC_SETUP_INCOMPLETE,
     RC_ZERO_PROGRESS,
     RC_SERVED_ONESHOT,
@@ -2372,10 +2373,43 @@ def read_todo_characters(path: Path, *, preserve_blank: bool = False) -> list[st
     return [line for line in lines if line]
 
 
+def _todo_file_text(entries: list[str]) -> str:
+    """A queue file's content: one entry per line, ending in one newline when
+    non-empty; an empty list is the empty string."""
+    return "\n".join(entries) + ("\n" if entries else "")
+
+
+def _todo_file_bytes(entries: list[str]) -> bytes:
+    """The bytes `write_todo_characters` actually puts on disk (text-mode newline
+    translation included).
+
+    `_finish_pop` uses it to recognise a file killed in the middle of a write: such
+    a file's content is always a prefix of these bytes."""
+    return _todo_file_text(entries).replace("\n", os.linesep).encode("utf-8")
+
+
 def write_todo_characters(path: Path, entries: list[str]) -> None:
-    """Publish complete UTF-8 rows, preserving positional blanks in character 2."""
+    """Persist a todo list back to disk, one entry per line.
+
+    Deliberately an **in-place rewrite** (`path.write_text`, same inode); do
+    **not** switch it back to an atomic `os.replace`. Users keep todo_prompt.md
+    open in an editor to watch the queue drain, and `os.replace` swaps the inode:
+    the editor reads that as "deleted and recreated" and pops a memory/disk
+    conflict dialog on every pop, while an in-place rewrite lets an open file
+    with no unsaved edits reload silently. The price is atomicity, but the files
+    are tiny, the write takes milliseconds, bot-side edits are protected by
+    `.backup/` + reconcile, and what resume really depends on is the checkpoint
+    (webrunner_progress.json), which stays atomic. The pop path has one more
+    safety net: `_finish_pop` recognises the half file a kill in the middle of
+    this line leaves behind (a prefix of the intended content) and finishes the
+    write, instead of mistaking it for a user edit and stopping. (CLAUDE.md
+    §Atomic writes, "One deliberate exception".)
+    On-disk contract: a non-empty list is joined with "\n" plus one trailing
+    "\n"; an empty list writes 0 bytes. It writes UTF-8 **without** a BOM: the
+    readers drop a leading BOM, so one pop removes a BOM the user saved in. That
+    is deliberate; do not make it preserve one."""
     require_current_profile(GENERATION_PROFILE)
-    atomic_text(path, "\n".join(entries) + ("\n" if entries else ""))
+    path.write_text(_todo_file_text(entries), encoding="utf-8")
 
 
 def reconcile_todo_with_disk(path: Path, remaining: list[str], *,
@@ -8086,8 +8120,53 @@ def _queue_hash(rows):
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+class QueueReordered(RuntimeError):
+    """The queue was reordered while a pair was generating, and the completed row
+    has no unique position in the current queue.
+
+    `run_batch` catches it and returns `RC_QUEUE_REORDERED`, which both supervisors
+    treat as "needs a human" (respawning will not fix the queue order). Before it
+    is raised, `_hold_reordered` has recorded the completed-but-unpopped row in
+    the progress file; the next start re-matches it in `_recover_pending_pop`.
+    **Not** a subclass of `GenerationProfileChanged`: that rc sends people to the
+    configuration, this one to the queue order (before this class existed the
+    case was reported as "generation settings changed")."""
+
+
+def _torn_todo_write(path, rows, after) -> bool:
+    """Is `path` the half file a kill in the middle of
+    `write_todo_characters(path, rows)` left behind?
+
+    Queue files are rewritten in place (see `write_todo_characters`), so a write
+    killed halfway always leaves a prefix of the intended bytes, the empty file
+    included (truncated on open, killed before the first byte). Compared as
+    **bytes**, not decoded: a half file cut inside a multi-byte character would
+    raise `QueueDecodeError` on decoding. `rows` must hash to the record's
+    `after`, otherwise it is not trusted (an older record without `written`, or
+    one that was edited)."""
+    if (not isinstance(rows, list) or not all(isinstance(row, str) for row in rows)
+            or _queue_hash(rows) != after):
+        return False
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    expected = _todo_file_bytes(rows)
+    return len(raw) < len(expected) and expected.startswith(raw)
+
+
 def _finish_pop(record):
-    """Replay missing writes only if all queue versions still match."""
+    """Replay missing writes only if all queue versions still match.
+
+    When a queue file hashes to neither "before" nor "after", first check whether
+    it is a half file `_torn_todo_write` recognises; if so, finish it from the
+    record's `written`. Only otherwise does it count as someone else's edit and
+    stop (`GenerationProfileChanged`, record left on disk). Caveat: the test is
+    only "is it a prefix of the intended content", so if someone cuts that queue
+    file down to its first few rows (or empties it) between a pop killed halfway
+    and the next start, it is completed as a half file too. That window is one
+    crash wide, while the opposite mistake (taking a half file for a user edit)
+    would stop every later restart on the same error."""
     require_current_profile(GENERATION_PROFILE)
     require_expected_profile(GENERATION_IDENTITY)
     if record.get("generation") != GENERATION_IDENTITY:
@@ -8098,13 +8177,22 @@ def _finish_pop(record):
             or type(position) is not int or position < 0 or "next" not in record
             or (record["next"] is not None and not isinstance(record["next"], dict))):
         raise GenerationProfileChanged("invalid pending queue pop")
+    written = record.get("written")
+    if not isinstance(written, list) or len(written) != len(_queue_paths()):
+        written = [None] * len(_queue_paths())
     edits = []
-    for index, (path, change) in enumerate(zip(_queue_paths(), changes, strict=True)):
+    for index, (path, change, rows_after) in enumerate(
+            zip(_queue_paths(), changes, written, strict=True)):
         if change is None:
             continue
         if not isinstance(change, (list, tuple)) or len(change) != 2:
             raise GenerationProfileChanged(f"invalid pending pop for {path.name}")
         before, after = change
+        if _torn_todo_write(path, rows_after, after):
+            print(f"  WARN: {path.name} stopped in the middle of the last pop's write; "
+                  f"finishing it from the pop journal", file=sys.stderr)
+            edits.append((path, list(rows_after)))
+            continue
         current = read_todo_characters(path, preserve_blank=index == 2)
         digest = _queue_hash(current)
         if digest == after:
@@ -8123,6 +8211,119 @@ def _finish_pop(record):
         _run_progress.clear_progress()
 
 
+def _queue_pairs(real):
+    """The four real queues → the pair sequence the batch would generate
+    (fallbacks, padding and Character 2's positional blanks computed exactly as
+    `read_queues` + `_queue_consume.decide` do, so it matches what the loop sees)."""
+    eff, fb = _effective_queues(real)
+    return _queue_consume.decide(*real, *eff, *fb, 0, 0).pairs
+
+
+def _same_pair(pair, batch, fallback, real) -> bool:
+    """Is `pair` the four columns that just finished? A column that was a fallback
+    at decision time and whose queue is still empty is not compared: it is never
+    popped, and an edited fallback file is not a reordered queue."""
+    return all(have == want or (was_fallback and not rows)
+               for have, want, was_fallback, rows
+               in zip(pair, batch, fallback, real, strict=True))
+
+
+def _completed_at(real, batch, fallback) -> list[int]:
+    """Which rows of `real` the completed four columns land on."""
+    return [index for index, pair in enumerate(_queue_pairs(real))
+            if _same_pair(pair, batch, fallback, real)]
+
+
+def _moved_behind(real, current, batch, skip) -> bool:
+    """The older test: some column's row at the cursor was replaced and the
+    original row shows up behind it (something was inserted or moved).
+
+    Used only when the full four columns cannot be found, to decide whether to
+    stop: without this sign the pop happens column by column at the cursor as
+    before (columns that do not match are left alone). An empty string is no
+    sign: Character 2's positional blanks and empty undesired prompts are all
+    over a queue, so deleting the one at the cursor always leaves another
+    behind it."""
+    expected = _queue_consume.consume(real, batch, skip)
+    return any(
+        original != rest and rows[skip:skip + 1] != original[skip:skip + 1]
+        and original[skip] and original[skip] in rows[skip + 1:]
+        for original, rest, rows in zip(real, expected, current, strict=True))
+
+
+def _checkpoint_locator(real):
+    """The `locate` for `_run_progress.after_pop`: find a checkpoint's new position
+    in `real` by its four-column identity. None when it is missing or ambiguous
+    (the positional rule decides then)."""
+    pairs = _queue_pairs(real)
+
+    def locate(item):
+        if item.get("generation") != GENERATION_IDENTITY:
+            return None
+        key = tuple(item.get(field) for field in ("prompt", "char1", "char2", "undesired"))
+        hits = [index for index, pair in enumerate(pairs) if pair == key]
+        return hits[0] if len(hits) == 1 else None
+    return locate
+
+
+def _journal_pop(current, batch, cursor, position, poppable, *, relocated=False):
+    """Pop row `position` of `current` (the four queues read under the queue lock):
+    the pop journal first, then the queues.
+
+    `cursor` is where the completed row's checkpoint was written; `poppable` says
+    per column whether there was a real row at the cursor at decision time (not
+    padding or a fallback); a column without one is left alone. `relocated`: the
+    queue was reordered and the pop is not at the cursor, so other checkpoints
+    are relocated by their four-column identity. The record's `written` holds
+    what each column is about to be written as; `_finish_pop` uses it to
+    recognise a write killed halfway."""
+    remaining = _queue_consume.consume(current, batch, position)
+    changes, written = [], []
+    for rows, rest, allowed in zip(current, remaining, poppable, strict=True):
+        if not allowed or rows == rest:
+            changes.append(None)
+            written.append(None)
+        else:
+            changes.append((_queue_hash(rows), _queue_hash(rest)))
+            written.append(list(rest))
+    # Later rows' checkpoints shift forward only when some queue really lost a row;
+    # shifting when nothing was popped would point a checkpoint at the previous row.
+    popped = any(change is not None for change in changes)
+    locate = None
+    if relocated:
+        settled = tuple(rest if change else rows
+                        for rows, rest, change in zip(current, remaining, changes))
+        locate = _checkpoint_locator(settled)
+    record = {"committing": changes, "written": written, "position": position,
+              "generation": GENERATION_IDENTITY,
+              "next": _run_progress.after_pop(cursor, shift=popped, at=position,
+                                              locate=locate)}
+    atomic_text(_run_progress.PROGRESS_FILE, json.dumps(record, ensure_ascii=False))
+    _finish_pop(record)
+    labels = ("prompt", "char1", "char2", "undesired")
+    where = "" if position == cursor else f" (moved to row {position + 1})"
+    for label, path, change, rest in zip(labels, _queue_paths(), changes, remaining):
+        if change:
+            print(f"  popped {label} entry{where}; {len(rest)} remaining in {path.name}")
+
+
+def _hold_reordered(batch, fallback, poppable, cursor):
+    """Record in the progress file "this row finished but has no unique position
+    to pop"; every existing checkpoint is kept.
+
+    No pop journal (`committing`) is written: that record is bound to queue
+    hashes, so once the user changes the order it never matches again and every
+    restart would stop on the same error. This marker is bound to the
+    four-column identity, and the next start's `_resolve_reordered` searches for
+    it in the queue as it is then."""
+    progress = _run_progress.read_progress() or {}
+    progress["reordered"] = {
+        "batch": list(batch), "fallback": list(fallback), "poppable": list(poppable),
+        "cursor": cursor, "generation": GENERATION_IDENTITY,
+    }
+    atomic_text(_run_progress.PROGRESS_FILE, json.dumps(progress, ensure_ascii=False))
+
+
 def _commit_pop(real, decision, skip):
     with file_lock(TODO_FILE_1):
         current = tuple(
@@ -8130,54 +8331,105 @@ def _commit_pop(real, decision, skip):
             reconcile_todo_with_disk(path, rows, preserve_blank=index == 2)
             for index, (path, rows, fallback) in enumerate(zip(_queue_paths(), real, decision.fb))
         )
-        # An insertion can move the completed row behind a new front. Journal
-        # the original pop so replay refuses the edit before touching any file.
+        poppable = tuple(len(original) > skip for original in real)
+        position, relocated = skip, False
         if current != real:
-            expected = _queue_consume.consume(real, decision.batch, skip)
-            displaced = any(
-                original != rest and rows[skip:skip + 1] != original[skip:skip + 1]
-                and original[skip] in rows[skip + 1:]
-                for original, rest, rows in zip(real, expected, current, strict=True)
-            )
-            if displaced:
-                current = real
-        remaining = _queue_consume.consume(current, decision.batch, skip)
-        changes = []
-        for rows, rest, original in zip(current, remaining, real):
-            if len(original) <= skip or rows == rest:
-                changes.append(None)
-            else:
-                changes.append((_queue_hash(rows), _queue_hash(rest)))
-        # Later rows' checkpoints shift forward only when some queue really lost a row;
-        # shifting when nothing was popped would point a checkpoint at the previous row.
-        popped = any(change is not None for change in changes)
-        record = {"committing": changes, "position": skip, "generation": GENERATION_IDENTITY,
-                  "next": _run_progress.after_pop(skip, shift=popped)}
+            # The queue was edited while the pair was generating. If the full four
+            # columns are still at the cursor, pop there as before. If not, search
+            # the whole queue: exactly one match → pop that row (no regeneration,
+            # no stall); zero or several → do not guess, leave a marker and stop for
+            # a human (`RC_QUEUE_REORDERED`). Zero matches with no sign of an
+            # insertion (the row was edited or deleted) → pop column by column at
+            # the cursor as before, leaving columns that do not match alone.
+            found = _completed_at(current, decision.batch, decision.fb)
+            if skip not in found:
+                if len(found) == 1:
+                    position, relocated = found[0], True
+                elif found or _moved_behind(real, current, decision.batch, skip):
+                    _hold_reordered(decision.batch, decision.fb, poppable, skip)
+                    print(f"queue reordered while a pair was generating: the completed row "
+                          f"matches {len(found)} rows of the current queue; nothing popped, "
+                          f"stopping until the queue order is checked", file=sys.stderr)
+                    raise QueueReordered(f"completed row matches {len(found)} rows")
+        _journal_pop(current, decision.batch, skip, position, poppable, relocated=relocated)
+
+
+def _valid_reordered(marker) -> bool:
+    width = len(_queue_paths())
+
+    def _listed(value, kind):
+        return (isinstance(value, list) and len(value) == width
+                and all(type(item) is kind for item in value))
+
+    return (isinstance(marker, dict) and _listed(marker.get("batch"), str)
+            and _listed(marker.get("fallback"), bool) and _listed(marker.get("poppable"), bool)
+            and type(marker.get("cursor")) is int and marker["cursor"] >= 0)
+
+
+def _resolve_reordered(record):
+    """The last round left a completed-but-unpopped marker: find that row again in
+    the queue as it is now.
+
+    Exactly one match → pop it (no regeneration); none → the row is no longer in
+    the queue (deleted or edited), drop the marker and carry on; several → still
+    no guessing, stop again (`QueueReordered`). Runs under the queue lock."""
+    require_current_profile(GENERATION_PROFILE)
+    require_expected_profile(GENERATION_IDENTITY)
+    marker = record.get("reordered")
+    if not _valid_reordered(marker):
+        print("  WARN: the completed-but-unpopped marker in the progress file is malformed; "
+              "dropping it", file=sys.stderr)
+        record.pop("reordered", None)
         atomic_text(_run_progress.PROGRESS_FILE, json.dumps(record, ensure_ascii=False))
-        _finish_pop(record)
-        labels = ("prompt", "char1", "char2", "undesired")
-        for label, path, change, rest in zip(labels, _queue_paths(), changes, remaining):
-            if change:
-                print(f"  popped {label} entry; {len(rest)} remaining in {path.name}")
+        return
+    if marker.get("generation") != GENERATION_IDENTITY:
+        raise GenerationProfileChanged("pending reordered pop belongs to a different profile")
+    batch, fallback = marker["batch"], marker["fallback"]
+    cursor, poppable = marker["cursor"], marker["poppable"]
+    current = tuple(read_todo_characters(path, preserve_blank=index == 2)
+                    for index, path in enumerate(_queue_paths()))
+    found = _completed_at(current, batch, fallback)
+    if len(found) > 1:
+        print(f"queue order still ambiguous: the completed row matches {len(found)} rows; "
+              f"nothing popped", file=sys.stderr)
+        raise QueueReordered(f"completed row still matches {len(found)} rows")
+    if found:
+        print(f"  queue order settled: popping the completed row at row {found[0] + 1}")
+        _journal_pop(current, batch, cursor, found[0], poppable, relocated=True)
+        return
+    print("  WARN: the completed row is no longer in the queue; nothing popped",
+          file=sys.stderr)
+    following = _run_progress.after_pop(cursor, shift=False,
+                                        locate=_checkpoint_locator(current))
+    if following:
+        atomic_text(_run_progress.PROGRESS_FILE, json.dumps(following, ensure_ascii=False))
+    else:
+        _run_progress.clear_progress()
 
 
 def _recover_pending_pop():
     with file_lock(TODO_FILE_1):
         record = _run_progress.read_progress()
-        if record and "committing" in record:
+        if not record:
+            return
+        if "committing" in record:
             _finish_pop(record)
+        elif "reordered" in record:
+            _resolve_reordered(record)
 
 
-def read_queues():
-    require_current_profile(GENERATION_PROFILE)
-    require_expected_profile(GENERATION_IDENTITY)
-    real_p = read_todo_characters(TODO_PROMPT_FILE)
+def _effective_queues(real):
+    """The four real queues before fallback → (the effective lists after fallback,
+    which columns are fallbacks).
+
+    `read_queues` and the re-match at pop time (`_queue_pairs`) share this one
+    rule."""
+    real_p, real_1, real_2, real_u = real
     eff_p, fb_p = list(real_p), False
     if not real_p:
         fb_text = read_text_safe(PROMPT_FILE)
         if fb_text:
             eff_p, fb_p = [fb_text], True
-    real_1 = read_todo_characters(TODO_FILE_1)
     eff_1, fb_1 = list(real_1), False
     if not real_1:
         fb_text = read_text_safe(CHARACTER1_FALLBACK_FILE)
@@ -8185,7 +8437,6 @@ def read_queues():
             eff_1, fb_1 = [fb_text], True
     # Character 2 is positional. A blank row explicitly means remove its UI
     # card for this pair; it must not be filtered out or replaced by fallback.
-    real_2 = read_todo_characters(TODO_FILE_2, preserve_blank=True)
     eff_2, fb_2 = list(real_2), False
     if not real_2:
         fb_text = read_text_safe(CHARACTER2_FALLBACK_FILE)
@@ -8194,7 +8445,6 @@ def read_queues():
     # An empty todo_undesired falls back to the whole content of undesired.md; if
     # undesired.md is empty too, all entries are empty strings (fill_main_undesired still
     # clears the current textarea).
-    real_u = read_todo_characters(TODO_UNDESIRED_FILE)
     eff_u, fb_u = list(real_u), False
     if not real_u:
         fb_text = read_text_safe(UNDESIRED_FILE)
@@ -8202,9 +8452,18 @@ def read_queues():
             eff_u, fb_u = [fb_text], True
     if real_2 and len(real_2) < max(len(real_p), len(real_1), len(real_u)):
         eff_2.append(read_text_safe(CHARACTER2_FALLBACK_FILE))
-    return ((real_p, real_1, real_2, real_u),
-            (eff_p, eff_1, eff_2, eff_u),
-            (fb_p, fb_1, fb_2, fb_u))
+    return (eff_p, eff_1, eff_2, eff_u), (fb_p, fb_1, fb_2, fb_u)
+
+
+def read_queues():
+    require_current_profile(GENERATION_PROFILE)
+    require_expected_profile(GENERATION_IDENTITY)
+    real = (read_todo_characters(TODO_PROMPT_FILE),
+            read_todo_characters(TODO_FILE_1),
+            read_todo_characters(TODO_FILE_2, preserve_blank=True),
+            read_todo_characters(TODO_UNDESIRED_FILE))
+    eff, fb = _effective_queues(real)
+    return real, eff, fb
 
 
 def parse_run_mode(argv) -> str:
@@ -8978,6 +9237,15 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
     except GenerationProfileChanged as error:
         print(f"generation profile changed: {error}", file=sys.stderr)
         return RC_PROFILE_CHANGED
+    except QueueReordered as error:
+        # The queue was reordered while a pair was generating and the completed row
+        # has no unique position: no pop, no respawn; wait until someone has looked
+        # at the queue order and runs again. The completed-but-unpopped marker is
+        # already in the progress file, and the next start re-matches it first
+        # (`_resolve_reordered`). No event: the bot knows from the rc which stop it is.
+        print(f"queue reordered during generation; stopping for a human: {error}",
+              file=sys.stderr)
+        return RC_QUEUE_REORDERED
     except GenerationBlockedError as error:
         # The site blocks generation and retrying will get nowhere → stop cleanly, and do
         # **not** let the supervisor respawn.

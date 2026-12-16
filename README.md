@@ -526,7 +526,11 @@ On those platforms the command hints in the bot's replies are rewritten into the
    does not press Generate when one of them cannot be confirmed.
 2. **Dynamic queue consumption**: the queues are re-read for every character,
    so an edit made while a run is in flight takes effect at the next pair
-   rather than at the next run.
+   rather than at the next run. If rows are inserted or moved while a pair is
+   generating, the finished pair is popped where it now sits; when its new
+   position is ambiguous (it appears twice, say) the batch stops with `8`
+   instead of guessing, and the next `/run` pops it once the order is settled
+   (it is not regenerated).
 3. **Per-pair loop**: generate up to the configured image count, downloading as
    it goes.
 4. **Completion threshold**: an entry is only popped from the queue once enough
@@ -541,7 +545,10 @@ On those platforms the command hints in the bot's replies are rewritten into the
 
 Return codes: `0` clean, `1` nothing to do, `2` session setup failed,
 `3` zero output, `4` blocked (do not respawn), `5` setup incomplete (do not
-respawn). The constants live in `axiomatic/_supervisor.py`.
+respawn), `6` single-image server finished (respawn), `7` generation settings
+unavailable or changed mid-run (do not respawn), `8` queue reordered and the
+finished row could not be located (do not respawn; check the order with
+`/queue`). The constants live in `axiomatic/_supervisor.py`.
 
 ---
 

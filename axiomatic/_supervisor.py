@@ -121,6 +121,19 @@ RC_SERVED_ONESHOT = 6
 #     and 6 is `RC_SERVED_ONESHOT`, so it takes 7, the first value neither rc
 #     contract has used.
 RC_PROFILE_CHANGED = 7
+# 8 = **the queue was reordered while a pair was generating, and the finished row
+#     has no unique position**. When a row finishes and is about to be popped it
+#     is no longer at the cursor (someone inserted rows in front of it or moved
+#     it), and the current queue has **no** row or **more than one** row with the
+#     same four columns. The batch refuses to guess: no pop, no pop journal (one
+#     bound to queue hashes would stall every restart), a "completed but not
+#     popped" marker in the progress file, then it stops for a human. The next
+#     start re-matches first: a unique position → pop that row (not regenerated);
+#     no match → drop the marker and run normally; still ambiguous → stop again.
+#     Respawning does not fix the queue order, so it needs a human. Upstream
+#     numbers this 7; here 7 is already `RC_PROFILE_CHANGED`, so it takes 8, the
+#     next value neither rc contract has used.
+RC_QUEUE_REORDERED = 8
 
 
 def webrunner_exit_needs_human(rc: int) -> bool:
@@ -131,7 +144,8 @@ def webrunner_exit_needs_human(rc: int) -> bool:
     chance of succeeding" — but the subject differs (webrunner child vs bot
     child), so these are deliberately two functions.
     """
-    return rc in (RC_GENERATION_BLOCKED, RC_SETUP_INCOMPLETE, RC_PROFILE_CHANGED)
+    return rc in (RC_GENERATION_BLOCKED, RC_SETUP_INCOMPLETE, RC_PROFILE_CHANGED,
+                  RC_QUEUE_REORDERED)
 
 
 def child_exit_is_fatal(rc: int) -> bool:

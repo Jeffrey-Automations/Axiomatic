@@ -323,6 +323,19 @@ def test_profile_failure_never_reports_an_account_block(sup_env):
     assert "帳號" not in _said(sup_env)
 
 
+def test_a_reordered_queue_stop_points_at_the_queue_not_at_settings(sup_env):
+    """產圖途中佇列被重排、產完的那一列找不到唯一位置（`RC_QUEUE_REORDERED`）：停下來，
+    叫使用者去看佇列順序。2026-12-16 之前這個情況走的是設定變更那一個 rc，bot 說的是
+    「生成設定已變更」——診斷錯，使用者會去查一個沒有變的設定。"""
+    _start(sup_env, rc=_supervisor.RC_QUEUE_REORDERED, alive=100.0)
+    assert _run(sup_env) == (None, None, None)
+    said = _said(sup_env)
+    assert not sup_env.spawns, "重生不會讓佇列自己排好"
+    assert "/queue" in said and "/run" in said, said
+    assert "生成設定" not in said and "帳號" not in said, said
+    assert sup_env.cleared == 1
+
+
 def test_the_blocked_notice_failing_still_clears_the_state(sup_env):
     """通知送不出去不可以讓清理跳過。
 

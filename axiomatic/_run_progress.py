@@ -70,6 +70,11 @@ def checkpoints() -> dict[int, dict]:
     progress = read_progress()
     if not progress or "committing" in progress:
         return {}
+    # The completed-but-unpopped marker (`_webrunner_shared._hold_reordered`) is not
+    # a checkpoint. Dropping it here means no progress file rebuilt from this list
+    # (`write_progress`, `after_pop`) carries it on; it only lives until the next
+    # start's `_recover_pending_pop` resolves it.
+    progress.pop("reordered", None)
     retained = progress.pop("retained", [])
     records = retained if isinstance(retained, list) else []
     result = {}
@@ -104,22 +109,50 @@ def write_progress(prompt: str, char1: str, char2: str, undesired: str,
     _atomic_write(current)
 
 
-def after_pop(position: int, *, shift: bool = True) -> dict | None:
+def after_pop(position: int, *, shift: bool = True, at: int | None = None,
+              locate=None) -> dict | None:
     """完成 `position` 那一列之後的檢查點：拿掉它，`shift` 時把後面的往前挪一格。
 
     只有佇列**真的**少了一列才可以挪（`shift=True`）。沒有任何佇列被 pop 的時候
     （例如產圖途中佇列被改過、這一列對不上），後面那些列的位置一個都沒變；照樣
-    往前挪的話，檢查點會對到它前一列，下一輪續跑就認錯角色。"""
+    往前挪的話，檢查點會對到它前一列，下一輪續跑就認錯角色。
+
+    `at`: the row the queue was actually popped at (default `position`). When
+    someone inserted rows in front of the completed row during generation, the
+    checkpoint still sits at the old cursor `position` while the pop happens at
+    `at`.
+    `locate`: optional, `(checkpoint) -> new position | None`. After a reorder
+    the position numbers themselves are no longer trustworthy, so the caller
+    finds each checkpoint by its four-column identity in the queue after the pop;
+    only the ones it returns None for move by the `shift` / `at` rule. When two
+    land on the same row, the located one wins and the other is dropped
+    (dropping one costs that row a restart from image 1, never a mismatched
+    pair)."""
     records = checkpoints()
     records.pop(position, None)
     if not records:
         return None
+    moved = position if at is None else at
+    located: dict[int, dict] = {}
+    fallback: dict[int, dict] = {}
     for index, item in records.items():
-        if shift and index > position:
-            item["position"] = index - 1
-    first = records.pop(min(records))
-    if records:
-        first["retained"] = list(records.values())
+        new = locate(item) if locate is not None else None
+        if type(new) is int and new >= 0:
+            located.setdefault(new, item)
+            continue
+        fallback[index - 1 if shift and index > moved else index] = item
+    for index, item in fallback.items():
+        located.setdefault(index, item)
+    if not located:
+        return None
+    for index, item in located.items():
+        if index:
+            item["position"] = index
+        else:
+            item.pop("position", None)
+    first = located.pop(min(located))
+    if located:
+        first["retained"] = [located[index] for index in sorted(located)]
     return first
 
 

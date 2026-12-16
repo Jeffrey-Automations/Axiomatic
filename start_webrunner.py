@@ -25,6 +25,10 @@ Mirrors the bot's `_watch_for_fallback` supervisor:
 - rc=7 (`RC_PROFILE_CHANGED` — the generation settings are unavailable or
   changed under a running batch): stop, no respawn; check the profile and
   restart. (Upstream numbers this 6; here 5 and 6 are already taken.)
+- rc=8 (`RC_QUEUE_REORDERED` — the queue was reordered while a pair was
+  generating and the finished row has no unique position): stop, no respawn;
+  check the queue order and rerun (the finished row is popped then, not
+  regenerated). (Upstream numbers this 7.)
 
 All six parameters come from `bot_config.json` → `webrunner_supervisor`
 via the shared `_bot_config.load_bot_config()` loader, so this launcher
@@ -91,6 +95,7 @@ from axiomatic._bot_config import load_bot_config
 from axiomatic._shared_files import atomic_text, file_lock
 from axiomatic._supervisor import (
     RC_PROFILE_CHANGED,
+    RC_QUEUE_REORDERED,
     RC_ZERO_PROGRESS,
     RetainedLog,
     webrunner_exit_made_no_progress,
@@ -543,6 +548,12 @@ def _supervise(cmd: list[str], variant: str, log, *, backoff_min: float,
             if rc == RC_PROFILE_CHANGED:
                 say(log, "supervisor: generation settings changed or unavailable, "
                          "check configuration and restart.", err=True)
+                return 1
+            if rc == RC_QUEUE_REORDERED:
+                say(log, "supervisor: the queue was reordered while a pair was generating "
+                         "and the finished row could not be located; check the queue "
+                         "order and rerun (the finished row is popped then, not "
+                         "regenerated).", err=True)
                 return 1
             say(
                 log,

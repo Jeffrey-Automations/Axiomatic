@@ -3151,6 +3151,17 @@ SHELL_DEFAULT_TIMEOUT_SEC = 60.0
 SHELL_MAX_TIMEOUT_SEC = 900.0
 SHELL_MAX_OUTPUT_CHARS = 200_000
 
+# How long to keep collecting output after the interpreter exits. Whatever the
+# interpreter itself wrote is already in the pipe the moment it exits, so normally
+# EOF arrives at once and nothing waits; this window only covers a program the
+# command started that still holds the same output, collecting the few lines it
+# writes around the exit before stopping (see `_pump_output`).
+SHELL_DRAIN_GRACE_SEC = 1.0
+# After the timeout kills the tree, how much longer to wait for the interpreter
+# before giving up (an unkillable process must not keep `!sh` from ever returning).
+SHELL_KILL_WAIT_SEC = 5.0
+_PIPE_POLL_SEC = 0.05
+
 # --------------------------------------------------------------------------
 # PowerShell encoding: unify it at the source, rather than picking a decoder at the
 # reading end
@@ -3292,6 +3303,144 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     kill_child_process_tree(proc)
 
 
+# --------------------------------------------------------------------------
+# Command output: stop reading when the interpreter exits, not when the last
+# program holding the pipe does
+# --------------------------------------------------------------------------
+# Programs a command starts (`Start-Process`, `cmd /c start`, any child sent to
+# the background) inherit the interpreter's stdout. They keep holding the pipe's
+# write end after the interpreter exits, so "read until EOF" waits for **them**
+# to exit — `communicate()` therefore hung until the timeout and then killed the
+# whole tree. The rule now: on a normal exit they keep running, as in an ordinary
+# shell; only the timeout and `/host sh stop` / `job_stop` kill the whole tree.
+#
+# So the end condition is "collect for `grace` seconds after the interpreter
+# exits", then close our end. Reading is **ask how much, then read that much**
+# (`PeekNamedPipe` on Windows, `select` elsewhere), so `os.read` never blocks and
+# the loop can always stop by itself. Two simpler-looking ways were measured and
+# do not work:
+# * closing the fd while another thread is blocked in `os.read` makes
+#   `os.close` itself **block until the other side writes or exits** (measured
+#   29.6 s, the child's whole lifetime);
+# * `CancelSynchronousIo` does unblock it (7 ms), but a cancel that lands between
+#   two reads does nothing and the next read blocks again, so it needs a cancel
+#   loop, and when that misses the fd still cannot be closed.
+#
+# Once our end is closed, a program that writes to stdout later gets a write
+# error (pipe closed), the same as a background program after its terminal
+# window is closed; a program whose output should be kept must redirect it to a
+# file itself.
+#
+# The interpreter is started with a plain `subprocess.Popen`, **not** through
+# `_process_job`'s job object, for two measured reasons:
+# * that job terminates the whole group when the interpreter (really the relay
+#   process) exits, which is exactly the behaviour being removed;
+# * and it **does not contain the Store `pwsh`**: `shutil.which("pwsh")` finds
+#   the app execution alias, and that process is not in our job (`IsProcessInJob`
+#   is 1 for the relay and conhost, 0 for pwsh), so on a timeout
+#   `TerminateJobObject` only killed the relay and the user's `Start-Sleep 61`
+#   ran to completion. An interpreter started directly is the bot's child, and
+#   `_kill_tree` walks the tree edge by edge to it and its still-linked
+#   descendants.
+#   Cost: on a timeout / stop, a grandchild whose intermediate parent already
+#   exited (the `cmd /c start` kind) cannot be reached by the tree walk and is
+#   left running; under the Store pwsh that kind was never in our job anyway.
+_PEEK_NAMED_PIPE: Any = None
+
+
+def _pipe_ready(fd: int) -> int | None:
+    """How many bytes this pipe can be read right now without blocking; `None`
+    means every write end is closed (or the pipe is broken)."""
+    if os.name == "nt":
+        global _PEEK_NAMED_PIPE  # pylint: disable=global-statement
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        if _PEEK_NAMED_PIPE is None:
+            peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+            peek.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                             ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+            peek.restype = wintypes.BOOL
+            _PEEK_NAMED_PIPE = peek
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+        except OSError:
+            return None
+        available = wintypes.DWORD()
+        if not _PEEK_NAMED_PIPE(handle, None, 0, None, ctypes.byref(available), None):
+            return None  # 109 = all write ends closed and the buffer empty; any other error also stops reading
+        return int(available.value)
+    import select
+    readable, _, _ = select.select([fd], [], [], 0)
+    return 65536 if readable else 0
+
+
+def _pipe_read(fd: int, size: int) -> bytes:
+    """Called only after `_pipe_ready` reported `size` bytes, so it never blocks."""
+    return os.read(fd, size)
+
+
+def _pump_output(proc: Any, on_text: Callable[[str], None], *,
+                 grace: float = SHELL_DRAIN_GRACE_SEC,
+                 deadline: float | None = None,
+                 on_deadline: Callable[[], None] | None = None) -> bool:
+    """Read `proc.stdout` as text into `on_text`; return whether `deadline` was hit.
+
+    Stops on any of: EOF; `grace` seconds after `proc` exited (anything written
+    later is not collected); after `deadline` has called `on_deadline` (the tree
+    kill), the interpreter still not exited `SHELL_KILL_WAIT_SEC` later. Decoding
+    matches a `text=True` `Popen`: UTF-8, bad bytes become U+FFFD, `\\r\\n` and
+    `\\r` both become `\\n`.
+
+    Every round checks the stop conditions before reading, so a program that keeps
+    writing after the interpreter exits cannot hold this loop either. Does not
+    close `proc.stdout`; that is the caller's job.
+    """
+    import codecs
+    import io
+    fd = proc.stdout.fileno()
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
+    exited_at: float | None = None
+    killed_at: float | None = None
+    eof = False
+    try:
+        while True:
+            now = time.monotonic()
+            if exited_at is None and proc.poll() is not None:
+                exited_at = now
+            if exited_at is not None and (eof or now - exited_at >= grace):
+                break
+            if exited_at is None and deadline is not None:
+                if killed_at is None and now >= deadline:
+                    killed_at = now
+                    if on_deadline is not None:
+                        on_deadline()
+                    continue
+                if killed_at is not None and now - killed_at >= SHELL_KILL_WAIT_SEC:
+                    break
+            # When the pipe reaches EOF first (the interpreter closed its stdout but
+            # is still running), do not stop: the exit code is not out yet and the
+            # timeout still counts. Just stop reading and wait for the exit.
+            size = None if eof else _pipe_ready(fd)
+            if size is None:
+                eof = True
+            if not size:
+                time.sleep(_PIPE_POLL_SEC)
+                continue
+            chunk = _pipe_read(fd, size)
+            if not chunk:
+                eof = True
+                continue
+            text = decoder.decode(chunk)
+            if text:
+                on_text(text)
+    finally:
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            on_text(tail)
+    return killed_at is not None
+
 
 def run_shell(command: str, *, timeout: float = SHELL_DEFAULT_TIMEOUT_SEC,
               cwd: Path | None = None) -> dict[str, Any]:
@@ -3317,16 +3466,15 @@ def run_shell(command: str, *, timeout: float = SHELL_DEFAULT_TIMEOUT_SEC,
         # nosec B603 — arbitrary command execution by design; the gate is at the
         # caller (owner-only). shell=False: argv goes straight to the interpreter,
         # without an extra layer of command-line parsing.
-        from _process_job import popen
-        proc = popen(  # nosec B603
+        # A plain `Popen`, not through the job object (`_process_job`); the reasons
+        # are the last two points above `_pump_output`. Output is read as bytes and
+        # decoded by `_pump_output`, so no text mode here.
+        proc = subprocess.Popen(  # nosec B603
             argv,
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             # The child gets its own hidden console, so the `SetConsoleOutputCP`
             # from `shell_argv`'s prefix cannot touch the bot's. Without it, a
             # single command run switches the bot console's code page from 950 to
@@ -3336,27 +3484,30 @@ def run_shell(command: str, *, timeout: float = SHELL_DEFAULT_TIMEOUT_SEC,
         )
     except OSError as error:
         raise GuiError("Could not start the command interpreter.") from error
-    timed_out = False
     # Register it so `shell_stop_all()` has something to kill. Without this, a
     # mistyped `!sh` could only wait out its timeout once started (up to 15
     # minutes), with no way to intervene in between.
     with _job_lock():
         _SHELL_PROCS.add(proc)
+    pieces: list[str] = []
     try:
-        output, _ = proc.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(proc)
-        try:
-            output, _ = proc.communicate(timeout=5)
-        except Exception:  # pylint: disable=broad-except
-            output = ""
+        timed_out = _pump_output(proc, pieces.append, deadline=started + limit,
+                                 on_deadline=lambda: _kill_tree(proc))
+        proc.poll()
     except Exception as error:  # pylint: disable=broad-except
         _kill_tree(proc)
         raise GuiError("An error occurred while running the command.") from error
     finally:
         with _job_lock():
             _SHELL_PROCS.discard(proc)
+        # `_pump_output` never blocks in a read, so this close cannot hang; a
+        # program still holding the write end gets a write error on its next
+        # write instead of making us wait for it.
+        try:
+            proc.stdout.close()
+        except Exception:  # pylint: disable=broad-except  # nosec B110
+            pass
+    output = "".join(pieces)
     output = strip_ansi(output or "")
     if len(output) > SHELL_MAX_OUTPUT_CHARS:
         output = output[:SHELL_MAX_OUTPUT_CHARS] + "\n… (output too long, truncated)"
@@ -3831,25 +3982,41 @@ def _close_job_streams(job: dict[str, Any]) -> None:
 
 def _job_reader(job: dict[str, Any]) -> None:
     """Collect the child's output line by line into the job's ring buffer until it
-    ends."""
+    ends.
+
+    "Ends" means the interpreter: once it exits, at most `SHELL_DRAIN_GRACE_SEC`
+    more seconds are collected and the exit code is recorded, without waiting for
+    programs it started to release the pipe (see the note above `_pump_output`).
+    """
     proc = job["proc"]
+    pending = [""]
+
+    def _append(line: str) -> None:
+        clean = strip_ansi(line)[:JOB_LOG_LINE_MAX_CHARS]
+        with _job_lock():
+            job["lines"].append(clean)
+            job["total_lines"] += 1
+            # Keep only the most recent stretch: a chatty build can emit
+            # hundreds of thousands of lines, and keeping them all would eat
+            # the bot's memory. The number of dropped lines is recorded
+            # separately, so nobody mistakes what they see for the whole thing.
+            overflow = len(job["lines"]) - JOB_LOG_MAX_LINES
+            if overflow > 0:
+                del job["lines"][:overflow]
+                job["dropped"] += overflow
+
+    def _on_text(text: str) -> None:
+        *complete, pending[0] = (pending[0] + text).split("\n")
+        for line in complete:
+            _append(line)
+
     try:
-        for line in proc.stdout:  # type: ignore[union-attr]
-            clean = strip_ansi(line.rstrip("\n"))[:JOB_LOG_LINE_MAX_CHARS]
-            with _job_lock():
-                job["lines"].append(clean)
-                job["total_lines"] += 1
-                # Keep only the most recent stretch: a chatty build can emit
-                # hundreds of thousands of lines, and keeping them all would eat
-                # the bot's memory. The number of dropped lines is recorded
-                # separately, so nobody mistakes what they see for the whole thing.
-                overflow = len(job["lines"]) - JOB_LOG_MAX_LINES
-                if overflow > 0:
-                    del job["lines"][:overflow]
-                    job["dropped"] += overflow
+        _pump_output(proc, _on_text)
     except Exception as error:  # pylint: disable=broad-except
         print(f"[gui] job {job['id']} reader failed: {error!r}", file=sys.stderr)
     finally:
+        if pending[0]:
+            _append(pending[0])  # a last line without a newline is still a line
         try:
             proc.wait()
         except Exception:  # pylint: disable=broad-except  # nosec B110
@@ -3857,9 +4024,11 @@ def _job_reader(job: dict[str, Any]) -> None:
         with _job_lock():
             job["rc"] = proc.returncode
             job["finished"] = time.time()
-        # The process has ended (`wait` returned) and nobody will use the pipes
+        # The interpreter has ended (`wait` returned) and nobody will use the pipes
         # again—close them explicitly rather than leaving it to the timing of
-        # reference counting. `job_send` blocks finished jobs first, and
+        # reference counting; a program the command started that still holds the
+        # write end gets a write error later instead of keeping the job "running"
+        # forever. `job_send` blocks finished jobs first, and
         # `job_close_input` is a no-op on a closed stream, so neither user-facing
         # entry point is affected.
         _close_job_streams(job)
@@ -3886,8 +4055,10 @@ def job_start(command: str, *, cwd: Path | None = None,
     try:
         # nosec B603 — arbitrary command execution by design; the gate is at the
         # caller (owner-only).
-        from _process_job import popen
-        proc = popen(  # nosec B603
+        # Same as `run_shell`: a plain `Popen`, so programs the job started stay
+        # running when it ends normally. stdout is read as bytes by `_pump_output`;
+        # text mode is only for an interactive job's stdin.
+        proc = subprocess.Popen(  # nosec B603
             argv,
             cwd=str(cwd or shell_cwd()),
             stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,

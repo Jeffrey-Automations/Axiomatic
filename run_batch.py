@@ -34,7 +34,8 @@ from _process_control import _pid_alive  # noqa: E402
 from _shared_files import file_lock  # noqa: E402
 from _webrunner_shared import (  # noqa: E402
     GENERATION_PROFILE, GENERATION_MODELS, GenerationProfileChanged,
-    GenerationProfileUnreadable, RC_PROFILE_CHANGED,
+    GenerationProfileUnreadable, QueueReordered, RC_PROFILE_CHANGED,
+    RC_QUEUE_REORDERED,
     WEBRUNNER_PAUSE_FILE,
     run_preflight,
 )
@@ -132,6 +133,13 @@ def main() -> int:
     except GenerationProfileChanged as error:
         print(f"run_batch: {error}", file=sys.stderr)
         return RC_PROFILE_CHANGED
+    except QueueReordered as error:
+        # The row the last round completed has no unique position in the queue:
+        # check the queue order, then run again.
+        print(f"run_batch: the row the last round completed has no unique position "
+              f"in the queue ({error}); check the queue order and run again.",
+              file=sys.stderr)
+        return RC_QUEUE_REORDERED
     except OSError as error:
         # 佇列鎖等太久（`TimeoutError`）或佇列／進度檔被別的程式握著
         # （`PermissionError`）。這是「現在讀不到」，不是程式錯誤，印一行就好，

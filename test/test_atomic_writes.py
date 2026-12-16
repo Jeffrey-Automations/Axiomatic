@@ -547,21 +547,36 @@ def test_the_real_pid_file_writer_would_be_caught_if_it_stopped_being_atomic(
         "掃描範圍或常數名對不上磁碟上那一行了。")
 
 
-def test_todo_pop_failure_preserves_the_complete_queue(tmp_path, monkeypatch):
+def test_the_todo_queue_writer_rewrites_in_place_on_purpose(tmp_path, monkeypatch):
+    """todo 佇列是 `CLAUDE.md` §Atomic writes 唯一刻意的例外：就地覆寫，不走 `os.replace`。
+
+    使用者把 `todo_prompt.md` 開在編輯器裡看它即時消化；`os.replace` 換掉 inode，
+    編輯器會判定「檔案被刪掉又重建」而每次 pop 都跳對話框，就地覆寫則讓沒有未存
+    編輯的開啟檔靜默重載。這個例外在 2026-12 被「順手修好」過一次（換成原子寫入、
+    連理由一起刪掉），所以這裡直接釘行為：寫入期間不得呼叫 `os.replace`、不得留下
+    任何暫存檔，而且同一個檔案（同一個 inode）被改寫。
+    被砍在寫入途中的半個檔由 `_webrunner_shared._finish_pop` 認出來補寫完（見
+    `test_edge_case_regressions` 的 torn-write 測試），所以這個例外不會把 pop 卡住。
+    """
     import _webrunner_shared as ws
     target = tmp_path / "todo_prompt.md"
     target.write_text("a\nb\n", encoding="utf-8")
+    before = os.stat(target)
 
-    def _fail(source, destination):
-        assert source.parent == destination.parent
-        assert source.read_text(encoding="utf-8") == "b\n"
-        raise OSError("replace failed")
+    def _no_replace(*_args):
+        raise AssertionError("todo 佇列不可以走 os.replace（編輯器會每次 pop 都跳對話框）")
 
-    monkeypatch.setattr(os, "replace", _fail)
-    with pytest.raises(OSError, match="replace failed"):
-        ws.write_todo_characters(target, ["b"])
-    assert target.read_text(encoding="utf-8") == "a\nb\n"
-    assert list(tmp_path.iterdir()) == [target]
+    monkeypatch.setattr(os, "replace", _no_replace)
+    ws.write_todo_characters(target, ["b"])
+    assert target.read_text(encoding="utf-8") == "b\n"
+    assert list(tmp_path.iterdir()) == [target], "就地覆寫不該留下任何暫存檔"
+    after = os.stat(target)
+    assert (after.st_ino, after.st_dev) == (before.st_ino, before.st_dev), (
+        "inode 換了：編輯器會把它當成刪掉又重建")
+    assert target.read_bytes() == ws._todo_file_bytes(["b"]), (
+        "`_todo_file_bytes` 必須等於實際寫出的位元組，`_finish_pop` 靠它認半個檔")
+    ws.write_todo_characters(target, [])
+    assert target.read_bytes() == b""
 
 
 def test_the_atomic_helpers_all_use_replace_onto_the_target(tmp_path, monkeypatch):

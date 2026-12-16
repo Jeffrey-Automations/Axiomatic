@@ -77,7 +77,7 @@
   `webrunner_progress.json`、`webrunner_generation.json`。
 - **webrunner 回傳碼**：`0` 乾淨收工、`1` 無事可做、`2` session setup 失敗、`3` 零產出
   （`RC_ZERO_PROGRESS`）、`4` 被擋住不重生（`RC_GENERATION_BLOCKED`）、`5` 設定／憑證
-  還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）、`7` 生成設定讀不到或在執行中被換掉（`RC_PROFILE_CHANGED`，不重生、等人處理；上游用 6，這裡 5 與 6 已經有主）。設定檔只是這一刻讀不到
+  還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）、`7` 生成設定讀不到或在執行中被換掉（`RC_PROFILE_CHANGED`，不重生、等人處理；上游用 6，這裡 5 與 6 已經有主）、`8` 產圖途中佇列被重排、剛完成的那一筆定位不出來（`RC_QUEUE_REORDERED`，不重生、等人處理；上游用 7，這裡 7 已經有主）。設定檔只是這一刻讀不到
   （`GenerationProfileUnreadable`，例如編輯器存檔的空窗，重讀幾次仍是 `OSError`）時回一般失敗 `1`，照退避重生。常數在 `_supervisor.py`。
 - **bot 回傳碼**：`3` 已經有另一個實例在跑（`RC_ALREADY_RUNNING`）、`5` 設定還沒填
   （`RC_SETUP_INCOMPLETE`，非預設平台「沒有可用的 transport」也走這個碼）。兩者都讓
@@ -107,8 +107,12 @@
    `run_preflight` → 建立 driver、登入與設定 → `ws.run_batch`：每個角色重讀四條佇列 →
    `_queue_consume.decide` → `generate_loop`（圖先下載成 `.part`，確認不是重複的才改名進資料夾）→
   達門檻才 pop 佇列（`_commit_pop`：在 `todo_character1` 的檔案鎖裡先把「要改哪幾條、改前改後的雜湊」
-  記進 `webrunner_progress.json`，再寫佇列；中途被砍時下一輪由 `_recover_pending_pop` 只補還沒寫的，
-  佇列在那之間被人改過就拒絕而不是蓋掉）→ `emit_event` 寫
+  與每一欄預定寫入的內容（`written`）記進 `webrunner_progress.json`，再就地覆寫佇列；中途被砍時下一輪由
+  `_recover_pending_pop` 只補還沒寫的——寫到一半的檔一定是預定位元組的前綴，`_finish_pop` 用 `written` 認出來補完——
+  佇列在那之間被人改過就拒絕而不是蓋掉。產圖途中佇列被重排時，`_commit_pop` 依四欄身分在目前的佇列裡找剛完成的
+  那一列：恰好一列就在那一列 pop、其他檢查點依身分重新定位；好幾列（或一列都沒有但舊列跑到游標後面）就不猜，
+  在進度檔留 `reordered` 標記（不寫雜湊日誌，所以不會每次重啟都卡住）並以 `RC_QUEUE_REORDERED` 停下，下一次
+  啟動由 `_resolve_reordered` 再找一次）→ `emit_event` 寫
    `events.ndjson` → bot `_event_watcher` / `_handle_event` 回報頻道。設定階段的
    `configure_sampler_settings` 套用啟動時載入的 `GenerationProfile`。
    `generation_config.json` 以 `active_profile` 選擇模型候選、產圖設定、todo 與 fallback 路徑，
@@ -206,9 +210,10 @@
   `_owner_detail` 單一決策點；憑證值在任何表面都不得送出（「Secrecy」）。
 - 所有中文使用台灣繁體詞彙，由 `test/test_language.py` 守門（「Language」）。各生成 profile 的佇列與備援提示詞是使用者資料，掃描時依 `generation_config.json` 與範例設定排除其路徑，包含尚未啟用的 profile。
 - Windows 上不得用 `os.kill(pid, 0)` 判斷行程存活（「Windows PID liveness」）。
-- 跨行程檔案一律同目錄暫存檔 → `os.replace` 原子寫入（「Atomic writes for cross-process files」）。todo 佇列現在也走
-  `_shared_files.atomic_text`，並在 `file_lock` 裡讀改寫，取代原本「就地覆寫」的例外；同一份檔案的讀改寫兩側
-  （bot 的佇列編輯與批次的 pop）共用 `todo_character1` 那一把鎖。
+- 跨行程檔案一律同目錄暫存檔 → `os.replace` 原子寫入（「Atomic writes for cross-process files」）。唯一刻意的例外是
+  批次寫 todo 佇列：`write_todo_characters` **就地覆寫**（換掉 inode 會讓開著佇列檔的編輯器每次 pop 都跳重新載入），
+  寫到一半被砍時由 pop 日誌的 `written` 補完；讀改寫仍在 `file_lock` 裡，bot 的佇列編輯與批次的 pop 共用
+  `todo_character1` 那一把鎖。
 - 文字 I/O 一律明寫 `encoding="utf-8"`，產生 Python 子行程時同時設定 `PYTHONIOENCODING`（「Text I/O always names its encoding」）。
 - 每次變更：冒煙 import、新斜線指令同步五份文件、`requirements.txt` 只設下限不釘版本、保留直譯器
   探索順序（「Definition of Done」）。
@@ -230,7 +235,7 @@ Dorossi tuning now resolves model aliases across providers and stores the matchi
 
 `/locate gone` 的圖片樣板以選填 `template` 附件傳入，`target` 可填門檻（預設 0.9），文字／視窗仍須有目標。安裝下限是 Python 3.13；排程狀態依主控台輸出代碼頁解碼，無主控台才退回 OEM。
 
-Windows 子行程由 `_process_job.py` 的工作物件管理，先指派、再以具名事件放行。CLI 保留 stdin/stdout；背景程式使用合作式閘門保留腳本及 PID 身分。關閉工作物件會清掉自己的子孫，不清掃其他瀏覽器。`_reply_confirm.py` 提供 60 秒確認／取消，執行前重新套用權限閘。後端號誌等待與 API 呼叫均可立即中止；日誌經管線附加寫入。桌面多擊、拖曳、鍵名與辨識狀態皆委派函式庫。
+Windows 子行程由 `_process_job.py` 的工作物件管理，先指派、再以具名事件放行。CLI 保留 stdin/stdout；背景程式使用合作式閘門保留腳本及 PID 身分。關閉工作物件會清掉自己的子孫，不清掃其他瀏覽器。例外是 `/host sh run` 與背景工作的直譯器：它們用一般的 `subprocess.Popen` 起、**不經**工作物件，正常結束時指令啟動的程式照一般 shell 的行為留著，只有逾時與 `/host sh stop`／`job_stop` 用 `_kill_tree` 砍整棵樹（市集版 `pwsh` 本來就不在工作物件裡，經工作物件的話逾時砍不到指令）；輸出由 `_gui_control._pump_output` 以不阻塞的方式讀（`PeekNamedPipe`／`select`），直譯器結束後最多再收 `SHELL_DRAIN_GRACE_SEC` 就停手。`_reply_confirm.py` 提供 60 秒確認／取消，執行前重新套用權限閘。後端號誌等待與 API 呼叫均可立即中止；日誌經管線附加寫入。桌面多擊、拖曳、鍵名與辨識狀態皆委派函式庫。
 
 一般後端隨父行程結束清理；由 bot 啟動的獨立批次會持有自己的不繼承工作物件 handle，保留 bot 重啟後重新收養的能力。明確停止透過 `TerminateJobObject` 結束整組，批次結束後不留瀏覽器子孫。單圖伺服器回傳 `RC_SERVED_ONESHOT`，批次監督者計為零進度而重生，單圖收尾不重生批次。
 

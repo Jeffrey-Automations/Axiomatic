@@ -136,6 +136,24 @@ def _terminal_crash_after_a_barren_character(h):
     h.patch("generate_loop", _gen)
 
 
+def _terminal_queue_reordered(h):
+    """產圖途中在完成的那一列前面插了一份重複的它：找到兩格、不猜，停下來等人。
+
+    不發事件：bot 從 rc 就知道是哪一種停止（`RC_QUEUE_REORDERED`）。而它絕不可以
+    發 `todo_done`——佇列明明還有東西，那一列也還沒 pop。
+    """
+    _one_pair(h)
+    h.patch("PROJECT_ROOT", h.dir)
+    calls = []
+
+    def _gen(_port, _name, cfg, *_a, **_k):
+        calls.append(1)
+        h.write_queue("todo_prompt.md", ["P0", "P1", "P1"])
+        h.write_queue("todo_character1.md", ["z", "a", "a"])
+        return cfg["images_per_character"]
+    h.patch("generate_loop", _gen)
+
+
 # (名稱, 佈置, 預期 rc, 預期事件)。`None` ＝這條路不該發任何事件。
 #
 # 往上炸的那一條**不在表裡**：它沒有 rc 可以比，而且它的重點是「不可以被
@@ -148,6 +166,7 @@ _TERMINALS = [
     ("generation blocked", _terminal_blocked, 4, "generation_blocked"),
     ("crash after a barren character",
      _terminal_crash_after_a_barren_character, 3, "critical_error"),
+    ("queue reordered", _terminal_queue_reordered, ws.RC_QUEUE_REORDERED, None),
 ]
 _TERMINAL_IDS = [case[0] for case in _TERMINALS]
 

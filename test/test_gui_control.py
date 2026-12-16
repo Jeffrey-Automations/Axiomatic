@@ -669,20 +669,36 @@ def test_run_shell_truncates_huge_output(monkeypatch):
     assert len(result["output"]) < 200
 
 
+class _QuietShellProc:
+    """給 `run_shell` 的假直譯器：已經結束、沒有輸出；讀輸出那一段由各測試換掉。"""
+
+    returncode = 0
+    pid = -1
+    stdin = None
+    stderr = None
+
+    def __init__(self):
+        import io
+        self.stdout = io.BytesIO(b"")
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
 def test_run_shell_clamps_timeout_to_ceiling(monkeypatch):
     seen = {}
 
-    class _FakeProc:
-        returncode = 0
-        pid = -1
+    def _fake_pump(proc, on_text, *, deadline=None, **_kwargs):
+        seen["budget"] = deadline - time.monotonic()
+        return False
 
-        def communicate(self, timeout=None):
-            seen["timeout"] = timeout
-            return "", ""
-
-    monkeypatch.setattr(gui.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    monkeypatch.setattr(gui.subprocess, "Popen", lambda *a, **k: _QuietShellProc())
+    monkeypatch.setattr(gui, "_pump_output", _fake_pump)
     gui.run_shell("echo hi", timeout=99_999)
-    assert seen["timeout"] == gui.SHELL_MAX_TIMEOUT_SEC
+    assert gui.SHELL_MAX_TIMEOUT_SEC - 5 < seen["budget"] <= gui.SHELL_MAX_TIMEOUT_SEC
 
 
 # --------------------------------------------------------------------------
@@ -4761,6 +4777,7 @@ def test_both_shell_spawn_points_get_their_own_console(monkeypatch):
         return _FakeProc()
 
     monkeypatch.setattr(gui.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(gui, "_pump_output", lambda *_a, **_k: False)
     gui.run_shell("echo hi", timeout=5)
     gui.job_start("echo hi")
     assert len(seen) == 2, f"預期兩個 spawn 點各一次，實際 {len(seen)}"
@@ -5594,26 +5611,47 @@ def test_record_to_steps_stops_at_the_step_cap_without_a_trailing_wait(fake_ac, 
     assert steps == ["click 0 0", "wait 1", "click 20 0"], steps
 
 
-class _ScriptedJobProc:
-    """給 `_job_reader` 的假行程：stdout 是一串固定的行，可選擇在某一行之後炸掉。"""
+def _script_pipe(monkeypatch, chunks, *, explode_after=None):
+    """讓 `_pump_output` 讀到一串固定的位元組區塊（每次讀一塊），可選擇在第幾塊炸掉。
 
-    def __init__(self, lines, *, explode_after=None, wait_raises=False):
-        self._lines = list(lines)
-        self._explode_after = explode_after
+    換的是 `_pipe_ready` / `_pipe_read` 這兩個接縫，`_pump_output` 自己的停手條件、
+    解碼與換行處理照樣跑。"""
+    pending = [chunk.encode("utf-8") if isinstance(chunk, str) else chunk for chunk in chunks]
+    served = [0]
+
+    def ready(_fd):
+        return len(pending[0]) if pending else None
+
+    def read(_fd, size):
+        if explode_after is not None and served[0] == explode_after:
+            raise OSError("pipe broke")
+        served[0] += 1
+        chunk = pending.pop(0)
+        assert size == len(chunk)
+        return chunk
+
+    monkeypatch.setattr(gui, "_pipe_ready", ready)
+    monkeypatch.setattr(gui, "_pipe_read", read)
+
+
+class _ScriptedJobProc:
+    """給 `_job_reader` 的假行程：已經結束；輸出由 `_script_pipe` 提供。"""
+
+    def __init__(self, *, wait_raises=False, returncode=3):
         self._wait_raises = wait_raises
-        self.returncode = 3
+        self.returncode = returncode
         self.closed = []
         self.stdout = self
         self.stderr = None
         self.stdin = None
 
-    def __iter__(self):
-        for index, line in enumerate(self._lines):
-            if self._explode_after is not None and index == self._explode_after:
-                raise OSError("pipe broke")
-            yield line
+    def fileno(self):
+        return -1
 
-    def wait(self):
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
         if self._wait_raises:
             raise RuntimeError("wait failed")
         return self.returncode
@@ -5630,7 +5668,8 @@ def test_a_chatty_job_keeps_only_the_newest_lines_and_counts_the_rest(monkeypatc
     """一個話多的建置可以吐出幾十萬行；只留最近的 `JOB_LOG_MAX_LINES` 行，丟掉的另外記數，
     `/proc job log` 才不會讓人以為看到了全部。"""
     monkeypatch.setattr(gui, "JOB_LOG_MAX_LINES", 3)
-    job = _job_record(_ScriptedJobProc([f"line {n}\n" for n in range(10)]))
+    _script_pipe(monkeypatch, [f"line {n}\n" for n in range(10)])
+    job = _job_record(_ScriptedJobProc())
     gui._job_reader(job)
     assert job["lines"] == ["line 7", "line 8", "line 9"]
     assert job["dropped"] == 7
@@ -5641,8 +5680,8 @@ def test_a_chatty_job_keeps_only_the_newest_lines_and_counts_the_rest(monkeypatc
 def test_a_job_reader_that_breaks_midway_still_records_the_exit(monkeypatch, capsys):
     """讀到一半管道壞掉：已讀到的行要留著、結束碼與結束時間照樣寫上（`finally`），
     否則 `/proc job list` 會永遠顯示這個作業還在跑。"""
-    job = _job_record(_ScriptedJobProc(["a\n", "b\n", "c\n"], explode_after=2,
-                                       wait_raises=True))
+    _script_pipe(monkeypatch, ["a\n", "b\n", "c\n"], explode_after=2)
+    job = _job_record(_ScriptedJobProc(wait_raises=True))
     gui._job_reader(job)
     assert job["lines"] == ["a", "b"]
     assert job["rc"] == 3 and job["finished"]
@@ -5696,43 +5735,102 @@ def test_run_shell_reports_an_interpreter_that_will_not_start(monkeypatch):
     assert str(excinfo.value) == "Could not start the command interpreter."
 
 
-class _ShellProc:
-    def __init__(self, failures):
-        self._failures = list(failures)
-        self.returncode = 7
-        self.pid = 4242
+class _ShellProc(_QuietShellProc):
+    """還在跑、而且砍不掉的直譯器（`poll` 一直是 None）。"""
 
-    def communicate(self, timeout=None):
-        if self._failures:
-            raise self._failures.pop(0)
-        return "", None
+    returncode = None
+    pid = 4242
+
+    def __init__(self):
+        super().__init__()
+        self.stdout = _ScriptedJobProc()   # 只需要 fileno() / close()
 
 
-def test_run_shell_kills_the_tree_when_communicate_fails_unexpectedly(monkeypatch):
+def test_run_shell_kills_the_tree_when_reading_output_fails_unexpectedly(monkeypatch):
     """不是逾時的意外（管道壞掉之類）：一樣要砍整棵行程樹、從 `_SHELL_PROCS` 拿掉，
     回本專案寫的那一句。"""
-    proc = _ShellProc([RuntimeError("pipe")])
+    proc = _ShellProc()
     killed = []
+
+    def _broken_pump(*_args, **_kwargs):
+        raise RuntimeError("pipe")
+
     monkeypatch.setattr(gui.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(gui, "_pump_output", _broken_pump)
     monkeypatch.setattr(gui, "_kill_tree", killed.append)
     with pytest.raises(GuiError) as excinfo:
         gui.run_shell("echo hi")
     assert str(excinfo.value) == "An error occurred while running the command."
     assert killed == [proc]
     assert proc not in gui._SHELL_PROCS
+    assert proc.stdout.closed == ["stdout"]
 
 
-def test_run_shell_timeout_survives_a_second_communicate_failure(monkeypatch):
-    """逾時之後砍樹、再收一次殘餘輸出；那一次也失敗時，回報的是「逾時」而不是例外。"""
-    proc = _ShellProc([subprocess.TimeoutExpired("x", 1), RuntimeError("gone")])
+def test_run_shell_gives_up_on_a_shell_that_survives_the_kill(monkeypatch):
+    """逾時砍樹之後直譯器仍然不結束（砍不掉）：最多再等 `SHELL_KILL_WAIT_SEC` 就回報
+    「逾時」，而不是讓 `!sh` 永遠不回來。"""
+    proc = _ShellProc()
     killed = []
+    _script_pipe(monkeypatch, [])
+    monkeypatch.setattr(gui, "_pipe_ready", lambda _fd: 0)   # 管道一直開著、一直沒東西
+    monkeypatch.setattr(gui, "SHELL_KILL_WAIT_SEC", 0.2)
+    monkeypatch.setattr(gui, "_PIPE_POLL_SEC", 0.01)
     monkeypatch.setattr(gui.subprocess, "Popen", lambda *a, **k: proc)
     monkeypatch.setattr(gui, "_kill_tree", killed.append)
+    started = time.monotonic()
     result = gui.run_shell("echo hi", timeout=1)
+    assert time.monotonic() - started < 5
     assert result["timed_out"] is True
     assert result["output"] == ""
-    assert result["rc"] == 7
+    assert result["rc"] is None
     assert killed == [proc]
+
+
+class _ExitingProc:
+    """第 `exit_after` 次 `poll()` 之後才結束的假行程（之前一直是 None）。"""
+
+    def __init__(self, exit_after=0, returncode=0):
+        self._left = exit_after
+        self.returncode = None
+        self._rc = returncode
+        self.stdout = _ScriptedJobProc()
+
+    def poll(self):
+        if self._left <= 0:
+            self.returncode = self._rc
+        self._left -= 1
+        return self.returncode
+
+
+def test_pump_output_decodes_like_text_mode_popen(monkeypatch):
+    """UTF-8 切在區塊中間、`\r\n` 與 `\r` 跨區塊——跟 `text=True` 的 `Popen` 讀到的一樣。"""
+    data = "佇列\r\n清空\rok".encode("utf-8")
+    _script_pipe(monkeypatch, [data[:2], data[2:7], data[7:9], data[9:]])
+    pieces = []
+    assert gui._pump_output(_ExitingProc(), pieces.append) is False
+    assert "".join(pieces) == "佇列\n清空\nok"
+
+
+def test_pump_output_stops_reading_a_launched_program_after_the_grace(monkeypatch):
+    """直譯器結束之後還有程式不停往同一條管道寫：寬限一到就收手，不被它留住。"""
+    monkeypatch.setattr(gui, "_pipe_ready", lambda _fd: 1)
+    monkeypatch.setattr(gui, "_pipe_read", lambda _fd, _n: b"x")
+    pieces = []
+    started = time.monotonic()
+    gui._pump_output(_ExitingProc(), pieces.append, grace=0.2)
+    assert 0.15 <= time.monotonic() - started < 3
+    assert pieces
+
+
+def test_pump_output_waits_for_the_exit_when_the_pipe_closes_first(monkeypatch):
+    """直譯器先關了 stdout 卻還在跑：不能就此收手，否則結束碼還沒出來。"""
+    _script_pipe(monkeypatch, ["done\n"])
+    monkeypatch.setattr(gui, "_PIPE_POLL_SEC", 0.01)
+    proc = _ExitingProc(exit_after=20, returncode=5)
+    pieces = []
+    gui._pump_output(proc, pieces.append)
+    assert proc.returncode == 5
+    assert "".join(pieces) == "done\n"
 
 
 class _FakeTreeProc:

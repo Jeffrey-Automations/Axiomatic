@@ -166,6 +166,7 @@ from _queue_consume import END_SENTINEL, is_end_marker as _is_end_marker
 from _supervisor import (
     LOG_PRUNE_INTERVAL_SEC,
     RC_PROFILE_CHANGED,
+    RC_QUEUE_REORDERED,
     log_retention_sec,
     prune_log_by_age,
     start_log_pump,
@@ -16085,9 +16086,17 @@ async def _watch_webrunner(channel, *, adopted: bool = False) -> None:
             # 重生只會看到同一個對話框，而且每輪重跑一次登入 ＋ setup。
             if webrunner_exit_needs_human(rc):
                 try:
-                    reason = ("生成設定已變更或無法讀取，請確認設定並重新啟動。"
-                              if rc == RC_PROFILE_CHANGED else
-                              "目前無法繼續，需要你先到瀏覽器處理帳號相關事項，處理完再用 `/run` 接續。")
+                    if rc == RC_PROFILE_CHANGED:
+                        reason = "生成設定已變更或無法讀取，請確認設定並重新啟動。"
+                    elif rc == RC_QUEUE_REORDERED:
+                        # The queue was reordered mid-generation and the finished row
+                        # has no unique position. The next `/run` re-matches first:
+                        # once the order is settled that row is popped, not regenerated.
+                        reason = ("產圖途中佇列順序被調整，剛產完的那一筆無法確定在佇列中的位置。"
+                                  "請用 `/queue` 確認順序（移除重複或放回原位）後再用 `/run` 接續。")
+                    else:
+                        reason = ("目前無法繼續，需要你先到瀏覽器處理帳號相關事項，"
+                                  "處理完再用 `/run` 接續。")
                     await channel.send(
                         f"{_alert_prefix()}⛔ 產圖已自動停止：{reason}佇列與進度都保留著。",
                         allowed_mentions=_alert_mentions())

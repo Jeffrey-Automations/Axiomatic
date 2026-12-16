@@ -253,22 +253,128 @@ def test_delayed_assignment_covers_the_actual_guarded_interpreter(real_jobs, tmp
         proc.communicate(timeout=5)
 
 
-def test_shell_and_background_job_reap_a_descendant_holding_stdout(real_jobs, monkeypatch, tmp_path):
+def _launcher(marker_dir, name, *, then_sleep=0):
+    """一支「啟動一個背景程式就走」的直譯器替身：孫行程繼承 stdout、睡 60 秒。"""
+    marker = marker_dir / name
+    tail = f"; import time; time.sleep({then_sleep})" if then_sleep else ""
+    code = ("import subprocess,sys; "
+            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+            f"open({str(marker)!r},'w').write(str(p.pid)); print('ready', flush=True){tail}")
+    return [sys._base_executable, "-c", code], marker
+
+
+def _launched_pid(marker):
+    for _ in range(400):
+        if marker.exists() and marker.read_text(encoding="utf-8").strip():
+            return int(marker.read_text(encoding="utf-8"))
+        time.sleep(.025)
+    raise AssertionError("the launched program never reported its pid")
+
+
+def _launched(marker):
+    return psutil.Process(_launched_pid(marker))
+
+
+def _gone_within(pid, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not psutil.pid_exists(pid):
+            return True
+        time.sleep(.05)
+    return False
+
+
+def _reap(proc):
+    if proc is not None:
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+
+
+def test_shell_and_background_job_leave_a_launched_program_running_without_hanging(
+        real_jobs, monkeypatch, tmp_path):
+    """擁有者裁定 2026-12-16：指令正常結束時，它啟動的程式（`Start-Process`、
+    `cmd /c start`、丟到背景的子行程）要像在一般 shell 裡一樣繼續跑；而那個程式還握著
+    繼承來的 stdout 時，`run_shell` 不得等它放開管道、作業也不得一直顯示「還在跑」。
+
+    `real_jobs` 是刻意留著的：哪天 shell 又改回 `_process_job.popen`，這支會在真的
+    工作物件底下跑，孫行程跟著組一起被終止，第一個斷言就紅。
+    """
     import _gui_control as gui
 
-    child = ("import subprocess,sys; subprocess.Popen([sys.executable,'-c',"
-             "'import time; time.sleep(45)']); print('ready')")
-    monkeypatch.setattr(gui, "shell_argv", lambda *_a, **_k: [sys._base_executable, "-c", child])
-    result = gui.run_shell("test", timeout=10, cwd=tmp_path)
-    assert not result["timed_out"] and result["output"].strip() == "ready"
+    argv, marker = _launcher(tmp_path, "shell.pid")
+    monkeypatch.setattr(gui, "shell_argv", lambda *_a, **_k: argv)
+    launched = None
+    try:
+        started = time.monotonic()
+        result = gui.run_shell("test", timeout=30, cwd=tmp_path)
+        elapsed = time.monotonic() - started
+        launched = _launched(marker)
+        assert not result["timed_out"] and result["rc"] == 0
+        assert result["output"].strip() == "ready"
+        # 孫行程會睡 60 秒；等它放開管道的話這裡至少 60 秒（或撞到 30 秒逾時）。
+        assert elapsed < 20, f"run_shell waited for the launched program ({elapsed:.1f}s)"
+        assert launched.is_running(), "a normal exit must not take the launched program with it"
+    finally:
+        _reap(launched)
+
+    argv, marker = _launcher(tmp_path, "job.pid")
+    monkeypatch.setattr(gui, "shell_argv", lambda *_a, **_k: argv)
+    launched = None
     job = gui.job_start("test", cwd=tmp_path)
     try:
-        for _ in range(500):
+        for _ in range(800):
             if not gui.job_log(job)["running"]:
                 break
-            time.sleep(.02)
-        assert not gui.job_log(job)["running"]
-        assert "ready" in gui.job_log(job)["text"]
+            time.sleep(.025)
+        log = gui.job_log(job)
+        assert not log["running"], "the job must finish when its interpreter does"
+        assert log["rc"] == 0 and "ready" in log["text"]
+        launched = _launched(marker)
+        assert launched.is_running(), "a finished job must not take the launched program with it"
     finally:
         gui.job_stop(job)
         gui.job_clear()
+        _reap(launched)
+
+
+def test_shell_timeout_and_job_stop_still_kill_what_the_command_launched(
+        real_jobs, monkeypatch, tmp_path):
+    """反方向：逾時與 `job_stop`（`/host sh stop` 走同一支 `_kill_tree`）仍然整棵砍掉——
+    直譯器還在跑、孫行程的父子邊還連著時。少了這支，「正常結束不砍」的改法可以順手把
+    逾時也弄成不砍，而上面那支照樣是綠的。"""
+    import _gui_control as gui
+
+    argv, marker = _launcher(tmp_path, "timeout.pid", then_sleep=60)
+    monkeypatch.setattr(gui, "shell_argv", lambda *_a, **_k: argv)
+    launched = None
+    try:
+        started = time.monotonic()
+        result = gui.run_shell("test", timeout=3, cwd=tmp_path)
+        assert result["timed_out"] and "ready" in result["output"]
+        assert time.monotonic() - started < 20
+        pid = _launched_pid(marker)
+        if not _gone_within(pid):
+            launched = psutil.Process(pid)
+            raise AssertionError("the timeout left the launched program running")
+    finally:
+        _reap(launched)
+
+    argv, marker = _launcher(tmp_path, "stop.pid", then_sleep=60)
+    monkeypatch.setattr(gui, "shell_argv", lambda *_a, **_k: argv)
+    launched = None
+    job = gui.job_start("test", cwd=tmp_path)
+    try:
+        launched = _launched(marker)
+        assert gui.job_stop(job)
+        assert _gone_within(launched.pid), "job_stop left the launched program running"
+        for _ in range(800):
+            if not gui.job_log(job)["running"]:
+                break
+            time.sleep(.025)
+        assert not gui.job_log(job)["running"]
+    finally:
+        gui.job_stop(job)
+        gui.job_clear()
+        _reap(launched)

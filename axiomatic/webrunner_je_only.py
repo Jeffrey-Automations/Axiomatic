@@ -1326,6 +1326,11 @@ def main() -> int:
     except ws.GenerationProfileChanged as error:
         print(f"queue recovery stopped: {error}", file=sys.stderr)
         return ws.RC_PROFILE_CHANGED
+    except ws.QueueReordered as error:
+        # The row the last round completed still has no unique position in the queue
+        # (see `ws._resolve_reordered`).
+        print(f"queue recovery stopped: {error}", file=sys.stderr)
+        return ws.RC_QUEUE_REORDERED
     # Reap orphan Chrome from any prior crashed / killed run before we spawn
     # our own (the "舊實例" spiral — see _kill_orphan_chrome).
     _kill_orphan_chrome()
