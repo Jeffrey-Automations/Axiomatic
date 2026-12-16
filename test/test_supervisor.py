@@ -2387,6 +2387,31 @@ def test_a_broken_console_does_not_stop_the_pump():
         "The child would then wedge in its own filled pipe.")
 
 
+@pytest.mark.parametrize("console", [
+    None,          # pythonw / no inherited standard handles: sys.stdout is None
+    object(),      # a stand-in with no write at all
+], ids=["no-console", "no-write"])
+def test_a_launcher_without_a_console_still_pumps_every_line(console):
+    """**Real defect**: with `sys.stdout` set to `None`, `echo_line` raised
+    `AttributeError`, and `pump_stream` only catches `OSError` / `ValueError`, so
+    the pump stopped on its first line. Measured: a status-only run started with
+    `pythonw` left only `supervisor launching:` in the log, not one line of the
+    child's output, and the child would later wedge on its filled pipe.
+    """
+    import _supervisor as sup
+
+    lines = ["第一行\n", "第二行\n", "第三行\n"]
+    log = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = console
+    try:
+        sup.pump_stream(iter(lines), log)
+    finally:
+        sys.stdout = saved
+    assert log.getvalue().count("行") == 3, (
+        f"with no console the pump stopped; only pumped {log.getvalue()!r}.")
+
+
 def test_pump_stream_tolerates_no_stream_at_all():
     """When `proc.stdout` is `None` (the caller gave no PIPE), finish quietly."""
     import _supervisor as sup

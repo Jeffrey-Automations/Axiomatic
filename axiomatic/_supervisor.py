@@ -804,24 +804,35 @@ def echo_line(line: str) -> None:
        hangs forever. Measured: 3 lines, only 1 pumped. That is worse than having
        no log at all: the supervisor is still alive, the batch is stuck, and it
        says nothing.
+    3. **With no console at all, `sys.stdout` is `None`.** That is what a
+       launcher started through `pythonw` (or anything that does not inherit the
+       standard handles) gets, and `None.write` raises `AttributeError`, which
+       neither clause above catches -- the pump thread died on its first line,
+       the log held nothing but `supervisor launching:`, and the child kept
+       running until its pipe filled. Measured: a status-only run started with
+       `pythonw` wrote no child output to the log in 40 seconds. With no console
+       the line goes to the log file only.
     """
+    out = sys.stdout
+    if out is None:
+        return
     try:
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        out.write(line)
+        out.flush()
         return
     except UnicodeEncodeError:
         pass                    # fall through to the replace-on-error write
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         return
     # The fallback path wraps itself again. `getattr` for `encoding`: this object
     # is not one we control (it could be any redirection wrapper), and a missing
     # attribute must not let the supervisor die over one log line either.
     # `LookupError` / `UnicodeError` cover "the stream lies about its encoding".
     try:
-        enc = getattr(sys.stdout, "encoding", None) or "ascii"
-        sys.stdout.write(line.encode(enc, "replace").decode(enc, "replace"))
-        sys.stdout.flush()
-    except (OSError, ValueError, UnicodeError, LookupError):
+        enc = getattr(out, "encoding", None) or "ascii"
+        out.write(line.encode(enc, "replace").decode(enc, "replace"))
+        out.flush()
+    except (OSError, ValueError, UnicodeError, LookupError, AttributeError):
         pass
 
 
