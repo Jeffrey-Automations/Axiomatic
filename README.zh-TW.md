@@ -275,6 +275,15 @@ py -3 wake_autostart.py --presence-only
 
 使用 `--presence-only` 只執行本機狀態偵測、bot 活動更新與本機 RPC。指令（`/3d` 除外，它只貼 3D 模型網址）、批次監督、排程與其他平台服務均不啟動。此模式只支援 Discord。註冊時會停用其他既有 Axiomatic 登入工作，包含批次，不會停止正在執行的程式。叫醒指令要求工作已註冊為此模式。直接執行 `start_discord_bot.py` 時省略旗標即可完整執行；再次以 `--install` 註冊會恢復設定中的登入工作。叫醒工作一律沿用註冊模式。
 
+### 多台主機共用同一個 bot 帳號
+
+```powershell
+py -3 start_discord_bot.py --platform discord --no-chat --no-mention-replies
+py -3 install_autostart.py --install --no-chat --no-mention-replies
+```
+
+多台主機跑同一個 Discord bot 帳號時，負責回覆的那台照常啟動，其餘主機加上這兩個選項。`--no-chat` 讓該實例略過 `/chat`；`--no-mention-replies` 讓它在 bot 被標記時不回覆。兩個選項可分開用、只作用在 Discord 平台（其他平台會拒絕），監督程式重啟 bot 時會沿用。`start_platforms.py` 不轉交它們，所以那台主機的 Discord 行程要直接用 `start_discord_bot.py` 起。要變更執行中的實例，請以新參數重新啟動該主機的監督程式。若使用登入自動啟動，以 `--install` 加上選項重新註冊：選項只寫進 Discord 那一筆 bot 工作，下次登入或透過 `wake_autostart.py` 叫醒時套用。
+
 ### 登入時自動啟動（Windows）
 
 ```powershell

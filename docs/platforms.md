@@ -56,6 +56,10 @@ py -3 start_platforms.py --list
 py -3 start_discord_bot.py --platform telegram
 ```
 
+多台主機共用同一個 Discord bot 帳號時，用來讓其中幾台不回 `/chat` 與標記的
+`--no-chat`／`--no-mention-replies` 只作用在 Discord 平台的行程，其他平台的行程會拒絕
+這兩個選項；用法見 {doc}`setup` 第 4 節。
+
 ```{note}
 **要同時跑兩個平台，要做的就是兩件事**：把那個平台的 token 檔填好，並在
 `bot_config.json` 的 `platforms.<名稱>.enabled` 設成 `true`。其餘都是自動的——

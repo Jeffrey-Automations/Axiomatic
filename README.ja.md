@@ -296,6 +296,15 @@ py -3 wake_autostart.py --presence-only
 
 `--presence-only` を指定すると、ローカルの状態検出、bot のアクティビティ更新、ローカル RPC のみを実行します。コマンド（3D モデルのリンクを貼るだけの `/3d` を除く）、バッチ監視、スケジュール、他のプラットフォームは起動しません。Discord のみ対応します。登録時には Batch を含む他の既存 Axiomatic ログオンタスクを無効にします。実行中のプロセスは停止しません。起動コマンドは、このモードで登録済みのタスクを必要とします。`start_discord_bot.py` を直接通常実行する場合はフラグを省略し、ログオンタスクの復元には `--install` で再登録します。登録済みタスクの起動には登録時のモードを使います。
 
+### 複数のホストで 1 つの bot アカウントを共有する
+
+```powershell
+py -3 start_discord_bot.py --platform discord --no-chat --no-mention-replies
+py -3 install_autostart.py --install --no-chat --no-mention-replies
+```
+
+複数のホストで同じ Discord bot アカウントを動かす場合、応答を担当するホストは通常どおり起動し、他のホストにはこれらのフラグを付けます。`--no-chat` はそのインスタンスで `/chat` を無視し、`--no-mention-replies` は bot がメンションされても応答しないようにします。2 つのフラグは個別に使え、Discord プラットフォームのみに作用し（他のプラットフォームでは拒否されます）、監視プロセスが bot を再起動しても引き継がれます。`start_platforms.py` はこれらを渡さないため、そのホストの Discord プロセスは `start_discord_bot.py` で直接起動してください。実行中のインスタンスを変更するには、新しいフラグでそのホストの監視プロセスを再起動します。ログオン時の自動起動では、フラグを付けて `--install` で再登録してください。フラグは Discord の bot タスクにだけ書き込まれ、次回のログオンまたは `wake_autostart.py` による起動時に適用されます。
+
 ### ログオン時に自動起動（Windows）
 
 ```powershell

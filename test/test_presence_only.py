@@ -127,8 +127,11 @@ def test_direct_bot_mode_skips_desktop_cleanup(monkeypatch):
     lock.release.assert_called_once()
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_launcher_restarts_keep_selected_mode(monkeypatch, tmp_path, enabled):
+@pytest.mark.parametrize("flags", [
+    [], ["--presence-only"], ["--no-chat"], ["--no-mention-replies"],
+    ["--no-chat", "--no-mention-replies"],
+])
+def test_launcher_restarts_keep_selected_mode(monkeypatch, tmp_path, flags):
     monkeypatch.setattr(launcher._platform_runtime, "ensure_state_dir", Mock())
     commands = []
     lock = SimpleNamespace(degraded=False, release=Mock())
@@ -140,13 +143,23 @@ def test_launcher_restarts_keep_selected_mode(monkeypatch, tmp_path, enabled):
     monkeypatch.setattr(launcher, "BOT_LOG", tmp_path / "bot.log")
     monkeypatch.setattr(launcher, "acquire_single_instance_lock", lambda path: lock)
     monkeypatch.setattr(launcher, "python_command", lambda: ["python"])
+    monkeypatch.setattr(launcher, "apply_generation_selection", Mock())
     monkeypatch.setattr(launcher, "stream_child", child)
     monkeypatch.setattr(launcher, "time", SimpleNamespace(
         monotonic=lambda: 0, sleep=lambda delay: None))
-    assert launcher.main(["--presence-only"] if enabled else []) == 0
-    assert len(commands) == 2
-    assert commands[0] == commands[1]
-    assert ("--presence-only" in commands[0]) is enabled
+    assert launcher.main(flags) == 0
+    assert commands == [["python", "-u", str(launcher.BOT_SCRIPT),
+                         "--platform", launcher.PLATFORM, *flags]] * 2
+
+
+@pytest.mark.parametrize("flags", [["--no-chat"], ["--no-mention-replies"]])
+def test_reply_flags_are_refused_off_the_native_platform(flags):
+    """The switches only govern the native platform's `/chat` and mentions;
+    on any other platform they would silently do nothing, so they are refused."""
+    for main in (launcher.main, b.main):
+        with pytest.raises(SystemExit) as error:
+            main(["--platform", "telegram", *flags])
+        assert error.value.code == 2
 
 
 def test_registration_preserves_mode_and_disables_existing_batch(monkeypatch):
@@ -170,6 +183,33 @@ def test_registration_preserves_mode_and_disables_existing_batch(monkeypatch):
     assert not any("/End" in call or "/Delete" in call for call in calls)
 
 
+def test_reply_flags_only_reach_the_native_bot_task(monkeypatch):
+    monkeypatch.setattr(ia._platform_runtime, "enabled_platforms",
+                        lambda config: ["discord", "telegram"])
+    registered = {}
+
+    def scheduler(*args):
+        if args[0] == "/Create":
+            xml = Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16")
+            registered[args[args.index("/TN") + 1]] = ElementTree.fromstring(xml).findtext(
+                ".//{http://schemas.microsoft.com/windows/2004/02/mit/task}Arguments")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    monkeypatch.setattr(ia, "_schtasks", scheduler)
+    monkeypatch.setattr(ia, "_current_user", lambda: "HOST\\USER")
+    flags = ("--no-chat", "--no-mention-replies")
+    assert ia.install(["bot", "batch"], reply_flags=flags) == 0
+    assert registered[ia.bot_task("discord")[0]].endswith(" ".join(flags))
+    assert not any(flag in registered[ia.bot_task("telegram")[0]] for flag in flags)
+    assert not any(flag in registered[ia.BATCH_TASK[0]] for flag in flags)
+
+
+def test_reply_flags_need_the_native_platform_enabled(monkeypatch):
+    monkeypatch.setattr(ia._platform_runtime, "enabled_platforms", lambda config: ["telegram"])
+    monkeypatch.setattr(ia, "_schtasks", Mock(side_effect=AssertionError("registered")))
+    monkeypatch.setattr(ia, "_current_user", lambda: "HOST\\USER")
+    assert ia.install(["bot"], reply_flags=("--no-chat",)) == 1
+
+
 @pytest.mark.parametrize("query_rc,change_rc,expected", [(1, 0, 1), (0, 1, 1), (0, 0, 0)])
 def test_disable_does_not_hide_failures(monkeypatch, query_rc, change_rc, expected):
     monkeypatch.setattr(ia, "_schtasks", lambda *args: subprocess.CompletedProcess(
@@ -181,6 +221,8 @@ def test_disable_does_not_hide_failures(monkeypatch, query_rc, change_rc, expect
 @pytest.mark.parametrize("args", [
     ["--status", "--presence-only"], ["--remove", "--presence-only"],
     ["--install", "--batch-only", "--presence-only"],
+    ["--status", "--no-chat"], ["--remove", "--no-mention-replies"],
+    ["--install", "--batch-only", "--no-chat"],
 ])
 def test_registration_rejects_incompatible_mode(args):
     with pytest.raises(SystemExit) as error:

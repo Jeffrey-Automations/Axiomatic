@@ -298,6 +298,15 @@ py -3 wake_autostart.py --presence-only
 
 Use `--presence-only` to run local status detection, bot activity updates, and local RPC only. Commands (except `/3d`, which only posts a 3D model link), batch supervision, scheduled work, and other platform transports remain off. The mode supports Discord only. Registration disables the other existing Axiomatic logon tasks, including Batch, without stopping running processes. The wake command requires a task already registered in this mode. Omit the flag when directly running `start_discord_bot.py` for full operation; register again with `--install` to restore the configured logon tasks. Wake always uses the registered mode.
 
+### Several hosts sharing one bot account
+
+```powershell
+py -3 start_discord_bot.py --platform discord --no-chat --no-mention-replies
+py -3 install_autostart.py --install --no-chat --no-mention-replies
+```
+
+When several hosts run the same Discord bot account, start the one that should answer as usual and start the others with these flags. `--no-chat` makes that instance ignore `/chat`; `--no-mention-replies` makes it not answer when the bot is mentioned. The two flags are independent, apply to the Discord platform only (other platforms refuse them), and are kept across supervisor restarts. `start_platforms.py` does not pass them on, so start that host's Discord process with `start_discord_bot.py`. To change a running instance, restart that host's supervisor with the new flags. For logon autostart, register again with `--install` plus the flags: they are written into the Discord bot task only and take effect at the next logon or `wake_autostart.py` wake.
+
 ### Start automatically at logon (Windows)
 
 ```powershell

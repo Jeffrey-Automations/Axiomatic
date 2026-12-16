@@ -16,6 +16,7 @@ Age-based log pruning (`prune_log_by_age` / `RetainedLog`) belongs to the same s
 """
 from __future__ import annotations
 
+import argparse
 import datetime
 import errno
 import json
@@ -32,6 +33,34 @@ import subprocess  # nosec B404 — the supervisor's whole job is to spawn child
 import sys
 import threading
 import time
+
+
+def add_bot_reply_arguments(parser: argparse.ArgumentParser) -> None:
+    """Per-instance reply switches, shared by the bot, its supervisor and the
+    autostart installer so the three spell them the same way.
+
+    The use case is several hosts sharing one bot account on the native
+    platform: one host answers, the others start with these flags so `/chat`
+    and mentions are not answered twice. They only govern the native platform's
+    slash `/chat` and its mentions, so callers refuse them for any other
+    platform rather than accept a switch that would silently do nothing.
+    """
+    parser.add_argument("--no-chat", dest="chat_enabled", action="store_false",
+                        help="讓這個 bot 略過 /chat")
+    parser.add_argument("--no-mention-replies", dest="mention_replies_enabled",
+                        action="store_false", help="讓這個 bot 被標記時略過回覆")
+
+
+def bot_reply_flags(args: argparse.Namespace) -> list[str]:
+    """The argv form of the switches `add_bot_reply_arguments` parsed, for
+    handing them on to a child (the supervisor passes them to every respawn,
+    the installer writes them into the scheduled task)."""
+    flags = []
+    if not getattr(args, "chat_enabled", True):
+        flags.append("--no-chat")
+    if not getattr(args, "mention_replies_enabled", True):
+        flags.append("--no-mention-replies")
+    return flags
 
 
 # The child uses this rc to say "I didn't break — **another instance is already

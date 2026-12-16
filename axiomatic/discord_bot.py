@@ -174,6 +174,7 @@ from _supervisor import (
     RC_ZERO_PROGRESS,
     RC_SERVED_ONESHOT,
     acquire_single_instance_lock,
+    add_bot_reply_arguments,
     restart_backoff,
     webrunner_exit_needs_human,
     webrunner_exit_made_no_progress,
@@ -25323,6 +25324,16 @@ async def _daily_health_loop() -> None:
 
 
 _PRESENCE_ONLY = False
+# Per-instance reply switches (`--no-chat` / `--no-mention-replies`, see
+# `_supervisor.add_bot_reply_arguments`): several hosts sharing one bot account
+# pick one to answer `/chat` and mentions. `/chat` stays registered either way:
+# every instance of the account shares one command registration, so the switch
+# only governs this process's dispatch (`_tree_check`, before autocomplete,
+# metrics and audit). The mention switch lives in `on_message`, not in
+# `_handle_mention`, because other transports call that directly for their own
+# text questions.
+_CHAT_ENABLED = True
+_MENTION_REPLIES_ENABLED = True
 # 僅狀態模式仍註冊並受理的斜線指令：只貼網址、不碰批次／佇列／主機／對話的那幾個。其他指令
 # 在這個模式下不受理，所以同步時也不留在平台上——留著只會讓人點了沒反應。
 _PRESENCE_ONLY_COMMANDS = frozenset({"3d"})
@@ -25827,7 +25838,8 @@ async def on_message(message: discord.Message) -> None:
     # 原生標記在任何頻道都有效，先於 CHANNEL_ID 閘派發。
     # 非擁有者的標記文字走獨立聊天；擁有者的非控制文字仍回預設圖。
     if is_mention and not content.startswith("!"):
-        await _handle_mention(message, question_entry=False)
+        if _MENTION_REPLIES_ENABLED:
+            await _handle_mention(message, question_entry=False)
         return
 
     # Everything else (!commands) is restricted to the configured channel —
@@ -26483,9 +26495,14 @@ async def _tree_check(interaction: discord.Interaction) -> bool:
     channel-only commands elsewhere is purely access-control and leaks no
     brand strings into other channels.
     """
+    command = getattr(interaction, "command", None)
     if _PRESENCE_ONLY:
         # 只受理 `_PRESENCE_ONLY_COMMANDS`；其餘（含自動完成）一律不受理
-        return getattr(getattr(interaction, "command", None), "qualified_name", None) in _PRESENCE_ONLY_COMMANDS
+        return getattr(command, "qualified_name", None) in _PRESENCE_ONLY_COMMANDS
+    if not _CHAT_ENABLED and getattr(command, "qualified_name", None) == "chat":
+        # This instance was started with `--no-chat`: another host sharing the
+        # account answers. Refused silently, before metrics and audit.
+        return False
     # ⚠️ `CommandTree._call` invokes this on its FIRST line, while the
     # autocomplete branch sits ~24 lines further down — so this hook fires on
     # every KEYSTROKE in an autocomplete field, not only on invocation.
@@ -26493,7 +26510,6 @@ async def _tree_check(interaction: discord.Interaction) -> bool:
     # bump a metric, and `send_message` on an autocomplete interaction errors.
     if interaction.type is discord.InteractionType.autocomplete:
         return True
-    command = interaction.command
     if command is None:
         return True
     key = "/" + command.qualified_name.replace(" ", ".")
@@ -29736,15 +29752,21 @@ RC_LOCK_UNAVAILABLE = 1
 
 
 def main(argv: list[str] | None = None) -> int:
-    global _PRESENCE_ONLY
+    global _PRESENCE_ONLY, _CHAT_ENABLED, _MENTION_REPLIES_ENABLED
     parser = argparse.ArgumentParser(description="啟動 bot。")
     parser.add_argument("--platform", default=ACTIVE_PLATFORM)
     parser.add_argument("--presence-only", action="store_true",
                         help="只啟用狀態偵測與更新")
+    add_bot_reply_arguments(parser)
     args = parser.parse_args(argv or [])
-    if args.presence_only and (args.platform != "discord" or ACTIVE_PLATFORM != "discord"):
+    native = args.platform == "discord" and ACTIVE_PLATFORM == "discord"
+    if args.presence_only and not native:
         parser.error("--presence-only 只支援 discord 平台")
+    if not (args.chat_enabled and args.mention_replies_enabled) and not native:
+        parser.error("--no-chat／--no-mention-replies 只支援 discord 平台")
     _PRESENCE_ONLY = args.presence_only
+    _CHAT_ENABLED = args.chat_enabled
+    _MENTION_REPLIES_ENABLED = args.mention_replies_enabled
     # 單一實例閘門，擺在**最前面**：拿不到鎖時什麼都還沒做，連 token 都還沒讀，
     # 所以第二個實例不會碰到任何共用狀態就結束。鎖必須綁在區域變數上活到 return
     # ——物件被回收 = fd 被關 = 鎖沒了。

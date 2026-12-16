@@ -141,6 +141,19 @@ py -3 start_discord_bot.py       # 或者只起預設平台那一個
 平台各起一支監督者；`--list` 只列出哪些會起來、哪些不會與原因。要指定單一平台就
 `py -3 start_discord_bot.py --platform <名稱>`。詳見 {doc}`platforms`。
 
+多台主機共用同一個 Discord bot 帳號時，負責回覆的主機照常啟動，其餘主機執行：
+
+```powershell
+py -3 start_discord_bot.py --platform discord --no-chat --no-mention-replies
+```
+
+`--no-chat` 關閉該實例的 `/chat` 回覆，`--no-mention-replies` 關閉 bot 被標記時的回覆。
+兩個選項可分開用、只支援 Discord 平台，監督程式重啟 bot 時會沿用；`start_platforms.py`
+不轉交它們，所以那台主機的 Discord 行程要直接用 `start_discord_bot.py` 起。要變更執行中的
+實例，請以新參數重新啟動該主機的監督程式。若使用登入自動啟動，用
+`py -3 install_autostart.py --install --no-chat --no-mention-replies` 重新註冊：選項只寫進
+Discord 平台那一筆 bot 工作，下次登入或透過 `wake_autostart.py` 叫醒該工作時就會套用。
+
 `start_discord_bot.py` 是**監督式啟動器**：bot 崩潰就重啟，第一次等 5 秒，若
 60 秒內又崩潰則退避加倍（上限 300 秒），活滿 60 秒就重置回 5 秒。不要把它改成
 固定間隔重啟——壞掉的 token 在緊密迴圈裡會狂打平台的連線端點而被封鎖。

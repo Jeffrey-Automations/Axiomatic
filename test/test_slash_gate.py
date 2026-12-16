@@ -646,6 +646,49 @@ def _gate(command, uid, channel_id, *, boom=False):
     return asyncio.run(b._tree_check(interaction)), interaction
 
 
+@pytest.mark.parametrize(("argv", "chat", "mentions"), [
+    ([], True, True),
+    (["--no-chat"], False, True),
+    (["--no-mention-replies"], True, False),
+    (["--no-chat", "--no-mention-replies"], False, False),
+])
+def test_instance_reply_flags(argv, chat, mentions, armed, monkeypatch):
+    """`--no-chat` refuses `/chat` silently (no reply, no metric, no audit row,
+    autocomplete included); `--no-mention-replies` leaves mentions unanswered.
+    Every other command is unaffected."""
+    for name in ("_PRESENCE_ONLY", "_CHAT_ENABLED", "_MENTION_REPLIES_ENABLED"):
+        monkeypatch.setattr(b, name, getattr(b, name))
+    monkeypatch.setattr(b._platform_runtime, "ensure_state_dir", Mock())
+    lock = types.SimpleNamespace(degraded=False, release=Mock())
+    monkeypatch.setattr(b, "acquire_single_instance_lock", lambda path: lock)
+    for name in ("_log_code_fingerprint", "_install_reconnect_log_filter",
+                 "_claim_batch_supervision", "check_setup"):
+        monkeypatch.setattr(b, name, Mock())
+    monkeypatch.setattr(b, "read_token", lambda path: "test-token")
+    monkeypatch.setattr(b.client, "run", Mock(), raising=False)
+    monkeypatch.setattr(b, "_gui", Mock())
+    assert b.main(argv) == 0
+
+    command = b.tree.get_command("chat")
+    assert command is b.slash_chat
+    allowed, interaction = _gate(command, b.OWNER_USER_ID, OTHER_CHANNEL)
+    assert allowed is chat
+    assert interaction.response.sent == []
+    if not chat:
+        for kind in (discord.InteractionType.application_command,
+                     discord.InteractionType.autocomplete):
+            guest = _FakeInteraction(command, STRANGER, OTHER_CHANNEL, itype=kind)
+            asyncio.run(b.tree._call(guest))
+            assert guest.command_failed and guest.response.sent == []
+        assert not _audit_lines(armed) and not b._METRICS_CMD_COUNTS
+
+    message = _mention("你好", STRANGER, OTHER_CHANNEL)
+    _deliver(message)
+    assert message.replies == (["測試回覆"] if mentions else [])
+    assert armed.chats == (["你好"] if mentions else [])
+    assert _gate(b.tree.get_command("help"), STRANGER, OTHER_CHANNEL)[0]
+
+
 # `!todo_prompt_add` 不在 `_VIEWER_COMMANDS` 也不在 `_ADMIN_COMMANDS` → 落到
 # `operator`；`!queue` 在 viewer 表裡。兩者都**不是**主機控制指令，所以擁有者閘
 # 不會先攔截，角色閘才跑得到。

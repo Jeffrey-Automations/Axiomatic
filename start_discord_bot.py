@@ -29,6 +29,11 @@ it. That is expected, not a duplicate launch (the launcher's own
 Usage:
     py -3 start_discord_bot.py
     py -3 start_discord_bot.py --platform telegram
+    py -3 start_discord_bot.py --no-chat --no-mention-replies
+
+``--no-chat`` / ``--no-mention-replies`` (native platform only) are handed to
+every respawn, so a host that shares the bot account with another one keeps
+leaving `/chat` and mentions to that host across restarts.
 """
 from __future__ import annotations
 
@@ -44,7 +49,9 @@ from axiomatic._bot_config import load_bot_config
 from axiomatic._supervisor import (
     RetainedLog,
     acquire_single_instance_lock,
+    add_bot_reply_arguments,
     apply_generation_selection,
+    bot_reply_flags,
     child_exit_is_fatal,
     log_retention_sec,
     other_launcher_pids,
@@ -138,9 +145,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--platform", default=PLATFORM)
     parser.add_argument("--presence-only", action="store_true",
                         help="只啟用狀態偵測與更新")
+    add_bot_reply_arguments(parser)
     args = parser.parse_args(argv or [])
-    if args.presence_only and (args.platform != "discord" or PLATFORM != "discord"):
+    native = args.platform == "discord" and PLATFORM == "discord"
+    if args.presence_only and not native:
         parser.error("--presence-only 只支援 discord 平台")
+    reply_flags = bot_reply_flags(args)
+    if reply_flags and not native:
+        parser.error("--no-chat／--no-mention-replies 只支援 discord 平台")
     if not BOT_SCRIPT.exists():
         print(f"missing {BOT_SCRIPT}", file=sys.stderr)
         return 1
@@ -203,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                                       "--platform", PLATFORM]
             if args.presence_only:
                 cmd.append("--presence-only")
+            cmd.extend(reply_flags)
             say(log, f"supervisor[{PLATFORM}] launching: {' '.join(cmd)}")
             delay = RESTART_DELAY_MIN
             attempt = 0

@@ -47,6 +47,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from axiomatic import _platform_runtime
+from axiomatic._supervisor import add_bot_reply_arguments, bot_reply_flags
 from axiomatic._bot_config import load_bot_config
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -223,7 +224,11 @@ def _current_user() -> str:
     return f"{domain}\\{user}" if domain else user
 
 
-def install(which: list[str], *, presence_only: bool = False) -> int:
+def install(which: list[str], *, presence_only: bool = False,
+            reply_flags: tuple[str, ...] = ()) -> int:
+    """`reply_flags` (`--no-chat` / `--no-mention-replies`) go onto the native
+    platform's bot task only: they switch off that platform's `/chat` and
+    mention replies, and the other platforms' bots would refuse them."""
     if presence_only and which != ["bot"]:
         raise ValueError("只偵測狀態模式只能註冊 bot")
     user = _current_user()
@@ -239,6 +244,14 @@ def install(which: list[str], *, presence_only: bool = False) -> int:
         tasks = [(task_name, script, extra + ["--presence-only"])]
     else:
         tasks = planned_tasks(which)
+    if reply_flags:
+        native = bot_task("discord")[0]
+        if native not in {name for name, _script, _extra in tasks}:
+            print("bot 回覆選項只作用在 discord 平台，請先啟用 discord 平台並設定憑證。",
+                  file=sys.stderr)
+            return 1
+        tasks = [(name, script, extra + list(reply_flags) if name == native else extra)
+                 for name, script, extra in tasks]
     if not tasks:
         # 一個都算不出來的時候要出聲。「註冊完成、但一筆工作都沒有」跟「註冊成功」
         # 印起來一模一樣，而症狀要到下一次重開機才出現。
@@ -478,9 +491,13 @@ def main(argv: list[str] | None = None) -> int:
     scope.add_argument("--batch-only", action="store_true")
     parser.add_argument("--presence-only", action="store_true",
                         help="只註冊狀態偵測與更新，停用其餘自動啟動工作")
+    add_bot_reply_arguments(parser)
     args = parser.parse_args(argv or [])
     if args.presence_only and (not args.install or args.batch_only):
         parser.error("--presence-only 只能搭配 --install，不能搭配 --batch-only")
+    reply_flags = tuple(bot_reply_flags(args))
+    if reply_flags and (not args.install or args.batch_only):
+        parser.error("bot 回覆選項只能搭配 --install，不能搭配 --batch-only")
 
     if os.name != "nt":
         print("這支腳本只支援 Windows 工作排程器。", file=sys.stderr)
@@ -490,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
              else ["batch"] if args.batch_only
              else ["bot", "batch"])
     if args.install:
-        return install(which, presence_only=True) if args.presence_only else install(which)
+        return install(which, presence_only=args.presence_only, reply_flags=reply_flags)
     if args.remove:
         return remove(which)
     return status(which)

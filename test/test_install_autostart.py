@@ -309,7 +309,7 @@ def test_schtasks_uses_the_console_output_codepage(monkeypatch, codepage, encodi
 def test_the_scope_flags_select_the_right_tasks(argv, expect, monkeypatch):
     """`--install` 不帶範圍旗標時**兩個都裝**，這是預設也是最常用的路徑。"""
     seen = []
-    monkeypatch.setattr(ia, "install", lambda which: seen.append(which) or 0)
+    monkeypatch.setattr(ia, "install", lambda which, **options: seen.append(which) or 0)
     monkeypatch.setattr(sys, "argv", ["install_autostart.py", *argv])
     monkeypatch.setattr(os, "name", "nt")
     assert ia.main(argv) == 0
