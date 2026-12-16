@@ -10,13 +10,9 @@ not published as a versioned library. Older snapshots are not supported.
 Do not open a public issue, pull request, or discussion for a suspected
 vulnerability.
 
-Use either private channel:
-
-- **GitHub Security Advisories.** Open a private report from this
-  repository's Security tab, **Report a vulnerability**. This is the
-  preferred channel.
-- **Email.** `jechenmailman@gmail.com`, with a subject line that begins
-  with `[SECURITY]`.
+Report it privately through **GitHub Security Advisories**: open the
+repository's Security tab and choose **Report a vulnerability**. Only the
+reporter and the maintainers can see the report.
 
 Include the affected version, platform, impact, and steps to reproduce.
 Do not attach credentials, tokens, or unredacted logs.
@@ -32,5 +28,7 @@ for that owner are argument lists passed to PowerShell or ``sh``. Do not
 extend that path to input from anyone else.
 
 Keep credentials in gitignored files. Files named as examples are
-placeholders. Do not commit tokens. The dashboard serves read-only GET
-requests.
+placeholders. Do not commit tokens. The dashboard's status pages are
+read-only. Its optional command console is off by default, listens on
+loopback only, and needs the one-time link the dashboard prints at startup.
+Treat that link like a credential.
