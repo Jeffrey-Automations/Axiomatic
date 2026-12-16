@@ -179,11 +179,16 @@ def _root_state_constants(sources=None) -> tuple[set[str], set[str]]:
             if (isinstance(value, ast.Call) and len(value.args) == 1
                     and not value.keywords):
                 value, wrapped = value.args[0], True
-            if not (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div)
-                    and isinstance(value.left, ast.Name)
-                    and value.left.id in _ROOT_NAMES
-                    and isinstance(value.right, ast.Constant)
-                    and isinstance(value.right.value, str)):
+            # `ROOT / "x" if cond else OTHER`: a conditional picks one of its branches
+            # at import time, so a root-path branch still lands in the repo root.
+            branches = ([value.body, value.orelse] if isinstance(value, ast.IfExp)
+                        else [value])
+            if not any(isinstance(v, ast.BinOp) and isinstance(v.op, ast.Div)
+                       and isinstance(v.left, ast.Name)
+                       and v.left.id in _ROOT_NAMES
+                       and isinstance(v.right, ast.Constant)
+                       and isinstance(v.right.value, str)
+                       for v in branches):
                 continue
             (per_platform if wrapped else shared).add(name)
     return per_platform, shared
@@ -197,11 +202,12 @@ def test_the_state_constant_extractor_tells_the_two_shapes_apart(tmp_path):
         "B = PROJECT_ROOT / 'b.json'\n"
         "C = PROJECT_ROOT / 'pkg' / 'c.py'\n"
         "D = SOMEWHERE_ELSE / 'd.json'\n"
-        "e = PROJECT_ROOT / 'e.json'\n",
+        "e = PROJECT_ROOT / 'e.json'\n"
+        "F = PROJECT_ROOT / 'f.json' if FLAG else B\n",
         encoding="utf-8")
     per_platform, shared = _root_state_constants([probe])
     assert per_platform == {"A"}, per_platform
-    assert shared == {"B"}, shared
+    assert shared == {"B", "F"}, shared
 
 
 def test_every_root_state_constant_picks_a_side():
