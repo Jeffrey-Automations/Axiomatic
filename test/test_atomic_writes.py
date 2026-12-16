@@ -1162,3 +1162,15 @@ def test_the_path_parity_check_sees_what_it_claims_to():
     assert _unexplained_findings(disagreements, uncomparable, {"X_FILE": "r"}) == ({}, uncomparable)
     assert _stale_exemptions(disagreements, uncomparable,
                              {"X_FILE": "r", "Y_FILE": "r", "Z_FILE": "r", "GONE": "r"}) == ["GONE", "Y_FILE"]
+
+
+def test_atomic_text_removes_its_temp_file_when_the_text_cannot_be_encoded(tmp_path):
+    """暫存檔名每次不同，所以非 OSError 的失敗（落單的代理字元）也要收掉暫存檔，
+    否則每一次失敗的存檔都在目錄裡多留一個 `.tmp`。"""
+    from _shared_files import atomic_text
+
+    target = tmp_path / "state.json"
+    for _ in range(3):
+        with pytest.raises(UnicodeEncodeError):
+            atomic_text(target, "\ud83d")
+    assert list(tmp_path.iterdir()) == []

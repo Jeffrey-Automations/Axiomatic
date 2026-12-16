@@ -256,6 +256,27 @@ def test_main_rejects_launching_profile_before_browser_boot(monkeypatch):
     assert runner.main() == ws.RC_PROFILE_CHANGED
 
 
+def test_a_failed_identity_publish_is_an_ordinary_crash_not_a_profile_change(monkeypatch):
+    """發布身分時的 I/O 錯誤（磁碟滿、防毒鎖檔）回一般的非零 rc，監督者照退避重生。
+
+    改之前它跟「設定變了」共用 `RC_PROFILE_CHANGED`，兩支監督者都把那個 rc 當成要人處理而
+    停掉——一次暫時的寫檔失敗就讓無人值守的批次整個停擺。
+    """
+    import webrunner_je_only as runner
+    import _supervisor as sup
+    monkeypatch.setattr(ws, "require_current_profile", lambda *_a: None)
+    monkeypatch.setattr(ws, "require_expected_profile", lambda *_a: None)
+
+    def _disk_full(*_a):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ws, "publish_generation_identity", _disk_full)
+    monkeypatch.setattr(runner, "start_driver", lambda: pytest.fail("browser must not start"))
+    rc = runner.main()
+    assert rc != 0 and rc != ws.RC_PROFILE_CHANGED
+    assert not sup.webrunner_exit_needs_human(rc), f"rc={rc} 會讓監督者停下來等人"
+
+
 def test_batch_profile_drift_stops_without_consuming(monkeypatch):
     with _RunBatchHarness() as harness:
         harness.write_queue("todo_prompt.md", ["P"])

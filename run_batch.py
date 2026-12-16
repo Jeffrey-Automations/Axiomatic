@@ -50,7 +50,13 @@ def _bot_spawned_pid() -> int | None:
     它印完佇列快照就把工作交給 `start_webrunner.py` 子行程，而那支在持有 Chrome
     槽的狀態下會再判一次，判不出來就拒絕啟動並回 rc=1（本函式的呼叫端原封不動
     把那個 rc 往上送）。所以這裡讀不出 pid 檔的下場只是「多印一份 run-plan
-    快照」——`run_preflight` 是唯讀的——然後被下游擋下來。
+    快照」，然後被下游擋下來。
+    ※ `run_preflight` **不是**唯讀的：開頭的 `_recover_pending_pop()` 會把上一輪
+    寫到一半的 pop 補寫完（改佇列檔與 `webrunner_progress.json`）。那一步在佇列鎖
+    裡做、而且冪等（只在佇列雜湊仍等於紀錄裡的「之前」時才寫），所以就算這裡誤判
+    成「沒有 instance 在跑」也不會跟活著的批次打架；但它會等佇列鎖（逾時丟
+    `TimeoutError`）、也可能撞上檔案鎖（`PermissionError`），呼叫端因此要接
+    `OSError`。
     `ValueError` 也**連帶**接住了 `UnicodeDecodeError`（它是 `ValueError` 的
     子類），所以不會像修之前的啟動器那樣直接炸穿。
 
@@ -121,6 +127,13 @@ def main() -> int:
     except GenerationProfileChanged as error:
         print(f"run_batch: {error}", file=sys.stderr)
         return RC_PROFILE_CHANGED
+    except OSError as error:
+        # 佇列鎖等太久（`TimeoutError`）或佇列／進度檔被別的程式握著
+        # （`PermissionError`）。這是「現在讀不到」，不是程式錯誤，印一行就好，
+        # 不要丟一整段 traceback 給使用者。
+        print(f"run_batch: 佇列檔案暫時無法存取（{type(error).__name__}: {error}）；"
+              f"稍後再試。", file=sys.stderr)
+        return 1
 
     # 4) 交給 supervised launcher 實際 spawn；它自己會挑對的直譯器
     #    （.venv → py -3 → sys.executable）跑 webrunner。

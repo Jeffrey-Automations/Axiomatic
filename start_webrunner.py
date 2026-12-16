@@ -168,15 +168,48 @@ def _save_pid(pid: int) -> None:
     """寫 `webrunner.pid`（原子；跨行程被讀的檔一律如此——半寫入會被讀成別的
     pid 或空字串，而讀的人不會知道自己讀錯了）。
 
-    寫的是 `Popen` 拿到的 pid。`.venv/Scripts/python.exe` 是轉接殼，真正的
-    webrunner 是它的子行程；但轉接殼會一直等到子行程結束才退出，所以拿它當
-    **存活訊號**是正確的（驗證端只問「還活著嗎」）。要**終止**才需要找真正那個
-    孫行程——那是 bot `_find_all_webrunner_pids` 的工作，不是這裡。"""
+    寫的是 `Popen` 拿到的 pid。`stream_child` 以工作物件閘門啟動批次時（`_process_job.popen`
+    的 `guarded=True`）直接起 venv 的 base 直譯器，那個 pid 就是批次本身；沒有走閘門時
+    （非 Windows）`.venv` 的 `python` 可能是轉接殼，但轉接殼會一直等到子行程結束才退出，
+    拿它當**存活訊號**一樣正確（驗證端只問「還活著嗎」）。
+
+    **寫不進去要往上丟，不可以吞掉**（2026-12-16 修回來）。呼叫端是 `_on_spawn`，它在
+    `stream_child` 的 spawn hook 保護裡：hook 丟例外 → `stream_child` 把**已經起來的**
+    子行程收掉、再把例外往上送。吞掉的話三件事一起壞：批次在沒有存活訊號的情況下照跑
+    （驗證端讀不到 pid 就判定沒人在跑、開第二套瀏覽器）、`_on_spawn` 照常把 Chrome 槽
+    放掉、而唯一的線索只有主控台上的一行。"""
+    with file_lock(WEBRUNNER_PID_FILE):
+        atomic_text(WEBRUNNER_PID_FILE, str(pid))
+
+
+# pid 檔寫入時間與行程建立時間都是牆鐘，比較時留一點餘裕：時鐘小幅往回校正不該把一個
+# 真的在跑的批次判成「pid 被重用」（那個方向的代價是在它旁邊再起一個）。
+_PID_REUSE_SLACK_SEC = 2.0
+
+
+def _pid_reused_since_written(pid: int) -> bool:
+    """`pid` 指向的行程是不是在 `webrunner.pid` 寫入**之後**才建立的——是的話，那個 pid
+    已經被別的行程重用，檔案是殘檔。
+
+    只有**證明得出來**才回 True。psutil 不在、讀不到建立時間（`AccessDenied`）、行程剛好
+    消失、檔案 stat 不了，一律回 False，交給呼叫端照「還活著」處理（保守：判不出來就不要
+    啟動）。
+
+    為什麼需要（2026-12-16）：崩潰、硬殺、藍底當機重開之後 `webrunner.pid` 會留下來，而
+    Windows 會很快重用 pid。只問「這個 pid 活著嗎」的話，殘檔一旦撞上一個無關的行程，
+    啟動器（含開機自動啟動）就永遠拒絕啟動，直到有人手動刪檔。所有寫這個檔的人（本檔、
+    bot、批次自己認領）都是在行程起來**之後**才寫，所以真正的持有者建立時間一定早於檔案。
+    """
     try:
-        with file_lock(WEBRUNNER_PID_FILE):
-            atomic_text(WEBRUNNER_PID_FILE, str(pid))
-    except OSError as error:
-        print(f"pid publication failed: {error!r}", file=sys.stderr)
+        import psutil
+    except ImportError:
+        return False
+    try:
+        written = WEBRUNNER_PID_FILE.stat().st_mtime
+        started = psutil.Process(pid).create_time()
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        return False
+    return started > written + _PID_REUSE_SLACK_SEC
 
 
 def _live_webrunner_pid() -> tuple[int | None, bool]:
@@ -202,6 +235,8 @@ def _live_webrunner_pid() -> tuple[int | None, bool]:
     * 檔案**存在但讀不出來**（權限、IO 錯誤、內容不是合法 UTF-8）→ **判不出來**
       → `(None, False)`，呼叫端不得啟動。
     * 檔案存在、讀得出來但不是數字（含空字串）→ 同上，判不出來。
+    * pid 活著、但那個行程是在檔案寫入**之後**才建立的 → pid 被重用，殘檔 →
+      `(None, True)`。判不出建立時間時照「活著」處理（`_pid_reused_since_written`）。
 
     `UnicodeDecodeError` 要單獨列：它是 `ValueError` 的子類、**不是** `OSError`，
     所以原本的 `except (FileNotFoundError, OSError)` 接不到它，內容不是合法 UTF-8
@@ -219,7 +254,9 @@ def _live_webrunner_pid() -> tuple[int | None, bool]:
         pid = int(raw)
     except ValueError:
         return None, False                   # 內容不是數字 → 判不出來
-    return (pid if _chrome_slot._pid_alive(pid) else None), True
+    if not _chrome_slot._pid_alive(pid) or _pid_reused_since_written(pid):
+        return None, True
+    return pid, True
 
 
 def _clear_pid_if_ours(pid: int) -> None:
@@ -341,7 +378,18 @@ def main() -> int:
     try:
         other, decided = _live_webrunner_pid()
         if other is not None or not decided:
-            say(None, "supervisor: webrunner.pid busy or unreadable, refusing to start", err=True)
+            # 拒絕的原因也要進記錄檔：開機自動啟動沒有人在看主控台，`/log tail` 是唯一看得到
+            # 「為什麼批次沒起來」的地方。這裡只附加一行——**不**修剪、不清舊行，因為記錄檔
+            # 可能正被那個在跑的批次寫著，拒絕啟動的這一份不該動它。
+            try:
+                log = RetainedLog(WEBRUNNER_LOG, max_age_sec=0)
+            except OSError:
+                log = None
+            reason = (f"another generation run is alive (pid {other})" if other is not None
+                      else "webrunner.pid exists but cannot be read")
+            say(log, f"supervisor: {reason}; refusing to start. Stop that run, or "
+                     f"remove webrunner.pid once nothing is running, then rerun.",
+                err=True)
             return 1
         prune_log_by_age(WEBRUNNER_LOG, max_age_sec=retention_sec)
         trim_log(WEBRUNNER_LOG, max_bytes=LOG_MAX_BYTES,
@@ -465,6 +513,8 @@ def _supervise(cmd: list[str], variant: str, log, *, backoff_min: float,
         def _on_spawn(proc: "subprocess.Popen") -> None:
             # 先寫 pid 再放槽——順序反過來會出現「槽空了、pid 還沒寫」的空窗，
             # 驗證端剛好在那一瞬間取槽就會判定沒人在跑、開出第二個 Chrome stack。
+            # `_save_pid` 寫不進去會丟例外：下面兩行都不會跑（槽不在這裡放），
+            # `stream_child` 收掉子行程之後，槽才由外層的 `finally` 放掉。
             _save_pid(proc.pid)
             spawned.append(proc.pid)
             _chrome_slot.release(SLOT_OWNER)

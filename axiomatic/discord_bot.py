@@ -1620,7 +1620,12 @@ async def cmd_character_add(message: discord.Message, path: Path, label: str,
 
 
 async def cmd_character_clear(message: discord.Message, path: Path) -> None:
-    write_todo_entries(path, [])
+    # 先用 `async_file_lock` 讓出迴圈等佇列鎖，再寫：`write_todo_entries` 自己在事件
+    # 迴圈上取鎖的逾時是 0 秒，批次剛好在 pop 的那一瞬間就會變成一句內部錯誤。
+    # 刻意不走 `write_todo_edit` 的「編輯期間佇列已變更」比對：清空不管中間被 pop
+    # 掉幾筆，結果都一樣，拒絕只會讓使用者白按一次。同一條執行緒再取同一把鎖是可重入的。
+    async with async_file_lock(TODO_FILE_1):
+        write_todo_entries(path, [])
     await safe_reply(message, f"cleared **{_list_label(path, message)}**")
 
 
@@ -3146,38 +3151,37 @@ async def cmd_swap(message: discord.Message, payload: str) -> None:
 async def cmd_log_clear(message: discord.Message) -> None:
     # 這一支**刻意留在事件迴圈上**，跟 `/log tail|grep|errors|size` 丟執行緒不一樣
     # （2026-09-19）。那四支只讀；這一支會截斷 log、刪掉上一輪的 `.prev`，而
-    # `_spawn_webrunner` 也在迴圈上對同兩個檔做「關 handle → 改名或複製成 `.prev` →
-    # 截斷重開」。丟到執行緒，截斷就可能落在輪替的「改名失敗」與「複製」之間，
-    # `.prev` 拿到的是一份空檔——崩潰證據在最需要的時候不見；在迴圈上兩者不可能交錯。
-    # 下面那條 handle 路徑碰的是 `_webrunner_log_handle` 這個全域，本來就只能在迴圈上。
+    # `_spawn_webrunner` 也在迴圈上對同兩個檔做輪替（改名或複製成 `.prev` → 截斷重開）。
+    # 丟到執行緒，截斷就可能落在輪替的「改名失敗」與「複製」之間，`.prev` 拿到的是一份
+    # 空檔——崩潰證據在最需要的時候不見；在迴圈上兩者不可能交錯。
     # 成本是固定的（`stat`、`unlink`、截斷，不讀內容）。
     #
-    # If the bot is the one holding the log file (webrunner running through
-    # !run in this session), truncate via that handle so Windows file-lock
-    # doesn't bite us.
-    if _webrunner_log_handle and not _webrunner_log_handle.closed:
-        try:
-            with _LOG_PRUNE_LOCK, file_lock(WEBRUNNER_LOG):
-                _webrunner_log_handle.seek(0)
-                _webrunner_log_handle.truncate()
-                _discard_prev_log()
-            await safe_reply(message, "已清空 log（透過使用中的 handle）")
-            return
-        except Exception as error:  # pylint: disable=broad-except
-            print(f"truncate via handle failed: {error!r}", file=sys.stderr)
+    # `_LOG_PRUNE_LOCK` 是 `threading.Lock`，依時間清記錄檔的那一輪會在**工作執行緒**裡
+    # 握著它整理檔案。在迴圈上阻塞式地等它，等多久整個事件迴圈（含 gateway 心跳）就停
+    # 多久，所以只試一次：拿不到就說忙、請使用者稍後再試。
     if not WEBRUNNER_LOG.exists():
         await safe_reply(message, "log 檔尚不存在")
         return
+    if not _LOG_PRUNE_LOCK.acquire(blocking=False):
+        await safe_reply(message, "log 正在整理中，請稍後再試。")
+        return
+    # 鎖只握在同步的那一段；回覆是網路往返，握著它 await 會讓 spawn 那一側在迴圈上
+    # 等這把鎖、而迴圈又在等這次回覆。
+    failure: OSError | None = None
     try:
-        with _LOG_PRUNE_LOCK, file_lock(WEBRUNNER_LOG):
+        with file_lock(WEBRUNNER_LOG):
             size = WEBRUNNER_LOG.stat().st_size + _discard_prev_log()
             WEBRUNNER_LOG.write_text("", encoding="utf-8")
     except OSError as error:
-        print(f"cmd_log_clear failed: {error!r}", file=sys.stderr)
+        failure = error
+    finally:
+        _LOG_PRUNE_LOCK.release()
+    if failure is not None:
+        print(f"cmd_log_clear failed: {failure!r}", file=sys.stderr)
         await safe_reply(
             message,
             _owner_error(
-                message, error, "清空 log 失敗（背景程式可能仍持有檔案 — 先 `/stop` 再試）")
+                message, failure, "清空 log 失敗（背景程式可能仍持有檔案 — 先 `/stop` 再試）")
         )
         return
     await safe_reply(
@@ -14878,23 +14882,42 @@ def _load_pid() -> tuple[int | None, bool]:
     """
     if not WEBRUNNER_PID_FILE.exists():
         return None, True
+    # **讀的時候不拿鎖。** 寫入端一律是同目錄暫存檔 → `os.replace`，所以讀到的不是舊的
+    # 就是新的，不會是半份。鎖在事件迴圈上逾時是 0 秒（`_shared_files.file_lock`），
+    # 寫入端剛好握著它的那一瞬間會丟 `TimeoutError`——那是 `OSError` 的子類，先前會
+    # 落進下面的「讀不出來 → 判不出來」，`_webrunner_alive()` 於是保守回「在跑」，
+    # 監督者以為已經有批次而安靜地不再重生。鎖只用來保護「刪掉殘檔」那一步。
     try:
-        with file_lock(WEBRUNNER_PID_FILE):
-            pid = int(WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip())
-            if _pid_alive(pid):
-                return pid, True
-            try:
-                WEBRUNNER_PID_FILE.unlink(missing_ok=True)
-            except OSError as error:
-                print(f"could not clear the webrunner pid file ({type(error).__name__})",
-                      file=sys.stderr)
-            return None, True
+        pid = int(WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip())
     except FileNotFoundError:
         return None, True
     except (ValueError, OSError) as error:
         print(f"webrunner pid file unreadable ({type(error).__name__}); "
               f"leaving it alone", file=sys.stderr)
         return None, False
+    if _pid_alive(pid):
+        return pid, True
+    _discard_stale_pid_file(pid)
+    return None, True
+
+
+def _discard_stale_pid_file(stale_pid: int) -> None:
+    """刪掉記著 `stale_pid` 的殘檔——但只在檔案**還是**那一筆時刪。
+
+    讀檔與刪檔之間，別的行程可能剛寫進一筆新的存活訊號；拿著鎖重讀一次、內容沒變才刪。
+    鎖拿不到（`TimeoutError`）或重讀失敗就留著：殘檔下次再清，刪錯的是別人有效的訊號。"""
+    try:
+        with file_lock(WEBRUNNER_PID_FILE):
+            try:
+                current = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                return
+            if current != str(stale_pid):
+                return
+            WEBRUNNER_PID_FILE.unlink(missing_ok=True)
+    except (OSError, ValueError) as error:
+        print(f"could not clear the webrunner pid file ({type(error).__name__})",
+              file=sys.stderr)
 
 
 def _clear_pid() -> None:
@@ -16162,15 +16185,29 @@ async def _watch_webrunner(channel, *, adopted: bool = False) -> None:
                 return
             if not await _acquire_chrome_slot_for_respawn("webrunner-respawn"):
                 return
+            already_running = False
             try:
-                if _webrunner_stop_requested or _webrunner_alive():
+                if _webrunner_stop_requested:
                     return
-                _webrunner_proc = None
-                _webrunner_pid = None
-                _webrunner_variant = None
-                ok, status = _spawn_webrunner()
+                already_running = _webrunner_alive()
+                if not already_running:
+                    _webrunner_proc = None
+                    _webrunner_pid = None
+                    _webrunner_variant = None
+                    ok, status = _spawn_webrunner()
             finally:
                 _release_chrome_slot()
+            if already_running:
+                # 不是 `/stop`：已經有別的批次在跑，或存活訊號判不出來（保守當成在跑）。
+                # 這裡收工是對的，但不能安靜收工——之後那個批次崩了不會有人重生它，
+                # 而頻道裡最後一句還停在「將在 N 秒後重新啟動」。
+                print("webrunner supervisor: another run is alive (or undecidable); "
+                      "not respawning", file=sys.stderr)
+                try:
+                    await channel.send("背景程式已在執行或無法確認狀態，暫停自動重啟。")
+                except Exception as error:  # pylint: disable=broad-except
+                    print(f"respawn skip notice send failed: {error!r}", file=sys.stderr)
+                return
             try:
                 await channel.send(status)
             except Exception as error:  # pylint: disable=broad-except
@@ -16895,9 +16932,11 @@ async def cmd_stop(message: discord.Message) -> None:
     #     被殺掉會照退避規則再生一個，於是下面那一步殺完、幾秒後又冒出一個新的，
     #     而使用者已經收到「已停止」。這不是改變 `/stop` 的語意，是讓它在有獨立
     #     監督者的情況下仍然做到它字面上說的事。
-    #     只終止監督者本身、**不**做樹狀終止：底下那個批次交給下面既有的
-    #     「先客氣、5 秒後強制」流程處理，維持原本的行為（見
-    #     `terminate_launcher_pids`）。
+    #     只終止監督者本身、不做樹狀終止——但這**保護不了**底下那個批次：監督者
+    #     把它放在 `KILL_ON_JOB_CLOSE` 的工作物件裡、唯一的 handle 在監督者手上，
+    #     所以監督者一死，批次與瀏覽器就被系統直接砍掉，不會走到下面「先客氣、5 秒後
+    #     強制」那一段（見 `terminate_launcher_pids`）。下面那一步仍然要做：它清的是
+    #     bot 自己監督的批次與孤兒。
     _stopped_launchers = 0
     _launcher_pids, _launcher_scan_ok = await _launcher_scan()
     if _launcher_pids:
@@ -17162,16 +17201,17 @@ async def _launcher_stop(message: discord.Message) -> None:
         await safe_reply(message, "目前沒有獨立監督者在執行。" + tail)
         return
     killed = await asyncio.to_thread(terminate_launcher_pids, pids)
-    # 目前那一輪批次**不會**跟著停：終止時刻意不做樹狀終止，理由見
-    # `terminate_launcher_pids`。講清楚，否則使用者會以為 `/launcher stop` 等於
-    # `/stop`，然後看著圖繼續產出來。
+    # 監督者管理的那一輪批次**會**跟著結束，而且沒有正常收尾：監督者用
+    # `_process_job.popen(guarded=True)` 把批次放進 `KILL_ON_JOB_CLOSE` 的工作物件，
+    # 唯一的 handle 握在監督者手上，監督者一被終止，批次（含瀏覽器）就被系統砍掉。
+    # 以前這裡說「批次會繼續跑完」，那是工作物件之前的行為。詳見 `terminate_launcher_pids`。
     tail = "" if scan_ok else "\n⚠️ 行程清單沒掃完整，可能還有沒停掉的，請再確認一次。"
     await safe_reply(message, _owner_detail(
         message,
-        f"🛑 已停止獨立監督者（{killed} 個）。目前這一輪批次會繼續跑完，"
-        "要連批次一起停請用 `/stop`。" + tail,
-        "🛑 已停止獨立監督者。目前這一輪批次會繼續跑完，"
-        "要連批次一起停請用 `/stop`。" + tail))
+        f"🛑 已停止獨立監督者（{killed} 個）。它管理的那一輪批次也一併結束了，"
+        "下次啟動會從進度接續。" + tail,
+        "🛑 已停止獨立監督者。它管理的那一輪批次也一併結束了，"
+        "下次啟動會從進度接續。" + tail))
 
 
 async def _launcher_status(message: discord.Message) -> None:
@@ -23412,9 +23452,14 @@ async def cmd_undo(message: discord.Message) -> None:
         await safe_reply(message, "nothing to undo — 沒有任何待回復的備份")
         return
     require_current_profile(GENERATION_PROFILE)
-    original, backup = _UNDO_STACK.pop()
+    # **先看、寫成功才拿掉。** 這一筆在寫回成功之前都還是使用者唯一的還原點：寫回失敗
+    # （佇列鎖被批次握著、權限）就 pop 掉的話，下一次 `/sys undo` 會跳過它去還原更舊
+    # 的那一筆，而這一筆的內容從此拿不回來。
+    entry = _UNDO_STACK[-1]
+    original, backup = entry
     if not backup.exists():
         print(f"undo: backup gone: {backup.name}", file=sys.stderr)
+        _drop_undo_entry(entry)
         await safe_reply(
             message,
             f"備份檔已不存在，跳過。剩 {len(_UNDO_STACK)} 筆可 undo"
@@ -23422,45 +23467,65 @@ async def cmd_undo(message: discord.Message) -> None:
         return
     # `UnicodeDecodeError` 不是 `OSError`。這一支特別不能加 `errors="replace"`：
     # 讀到的內容會被**寫回原檔**，把亂碼寫回佇列等於用 undo 弄壞資料，比「這筆
-    # undo 做不到」糟得多。所以解不開就拒絕，備份留在原地讓人自己處理。
+    # undo 做不到」糟得多。所以解不開就拒絕，備份留在原地讓人自己處理。解不開是永久的，
+    # 這一筆從堆疊拿掉（不然每次 undo 都卡在它上面）；讀檔的 `OSError` 可能只是暫時的，留著。
     try:
         backup_content = backup.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         print(f"undo read backup failed: {error!r}", file=sys.stderr)
+        if isinstance(error, UnicodeDecodeError):
+            _drop_undo_entry(entry)
         await safe_reply(message, _owner_error(
             message, error, "讀取備份失敗，請查看 log。"))
         return
-    if backup_content == _UNDO_SENTINEL_ABSENT:
-        # 原檔當初不存在；刪原檔還原「不存在」狀態。
-        try:
-            with file_lock(TODO_FILE_1):
-                original.unlink(missing_ok=True)
-        except OSError as error:
-            print(f"undo delete failed: {error!r}", file=sys.stderr)
-            await safe_reply(message, _owner_error(
-                message, error, "undo (delete) 失敗，請查看 log。"))
-            return
-        backup.unlink(missing_ok=True)
+    absent = backup_content == _UNDO_SENTINEL_ABSENT
+    # 佇列鎖用 `async_file_lock` 讓出迴圈等，不在迴圈上用 0 秒逾時硬取：批次剛好在 pop
+    # 的那一瞬間，undo 就會失敗。等待期間另一個 `/sys undo` 可能已經還原了同一筆，所以
+    # 拿到鎖之後再確認一次它還在堆疊裡。
+    try:
+        async with async_file_lock(TODO_FILE_1):
+            if entry not in _UNDO_STACK:
+                already = True
+            else:
+                already = False
+                if absent:
+                    # 原檔當初不存在；刪原檔還原「不存在」狀態。
+                    original.unlink(missing_ok=True)
+                else:
+                    _atomic_write_text(original, backup_content)
+    except OSError as error:
+        print(f"undo {'delete' if absent else 'write-back'} failed: {error!r}",
+              file=sys.stderr)
+        await safe_reply(message, _owner_error(
+            message, error,
+            "undo (delete) 失敗，請查看 log。" if absent else "undo 寫回失敗，請查看 log。"))
+        return
+    if already:
+        await safe_reply(message, f"這一筆已經還原過了。剩 {len(_UNDO_STACK)} 筆可 undo")
+        return
+    _drop_undo_entry(entry)
+    backup.unlink(missing_ok=True)
+    if absent:
         await safe_reply(
             message,
             f"undo: 刪掉 **{_list_label(original, message)}**（原本就不存在）。"
             f"剩 {len(_UNDO_STACK)} 筆可 undo"
         )
         return
-    try:
-        with file_lock(TODO_FILE_1):
-            _atomic_write_text(original, backup_content)
-    except OSError as error:
-        print(f"undo write-back failed: {error!r}", file=sys.stderr)
-        await safe_reply(message, _owner_error(
-            message, error, "undo 寫回失敗，請查看 log。"))
-        return
-    backup.unlink(missing_ok=True)
     await safe_reply(
         message,
         f"undo: 還原 **{_list_label(original, message)}**（{len(backup_content)} 字）。"
         f"剩 {len(_UNDO_STACK)} 筆可 undo"
     )
+
+
+def _drop_undo_entry(entry: tuple[Path, Path]) -> None:
+    """把**這一筆**從 undo 堆疊拿掉（不是拿掉頂端那一筆）：等鎖的期間別的寫入可能又推了
+    新的上去。已經不在就算了。"""
+    try:
+        _UNDO_STACK.remove(entry)
+    except ValueError:
+        pass
 
 
 # ---------- favorites helpers --------------------------------------------
@@ -26547,7 +26612,21 @@ async def _slash_run(interaction: discord.Interaction, handler, *args,
         async def execute(checked):
             await _slash_run(checked, handler, *args, detach_ack=detach_ack, _confirmed=True)
         view = _reply_confirm.ConfirmView(owner_id=interaction.user.id, authorize=authorize, execute=execute)
-        view.message = await safe_reply(proxy, "⚠️ 這會清空或刪除資料。請確認或取消。", view=view)
+        prompt = "⚠️ 這會清空或刪除資料。請確認或取消。"
+        # 這條路在 defer **之前**：互動還沒被回應過。走 followup 的話平台會拒絕
+        # （沒有回應過的互動，它的 webhook 還不存在），proxy 的退路改用頻道送出，
+        # 按鈕是出現了，互動本身卻在三秒後被標成「應用程式沒有回應」。所以第一則要
+        # 走 `response.send_message`，再用 `original_response()` 拿回訊息給逾時編輯用。
+        response = getattr(interaction, "response", None)
+        if response is None or response.is_done():
+            view.message = await safe_reply(proxy, prompt, view=view)
+            return
+        await response.send_message(prompt, view=view)
+        try:
+            view.message = await interaction.original_response()
+        except (discord.HTTPException, discord.ClientException) as error:
+            print(f"confirmation message lookup failed: {type(error).__name__}",
+                  file=sys.stderr)
         return
     proxy = interaction.extras.get("proxy") or _InteractionMessageProxy(interaction)
     try:
@@ -29624,6 +29703,13 @@ async def _run_transport_only() -> bool:
         await _prune_logs_by_age_if_due()
 
 
+# 單一實例鎖「判斷不出來」（`degraded`）時的結束碼。刻意是 1（一般失敗）而不是
+# `RC_ALREADY_RUNNING`：後者對啟動器的意思是「重試沒有意義，收工」，而鎖呼叫壞掉
+# 可能只是暫時的檔案系統問題。見 `_supervisor.acquire_single_instance_lock` 那段
+# 「判斷不出來時往哪邊倒」——那裡的政策是不要因為這種事讓 bot 永久起不來。
+RC_LOCK_UNAVAILABLE = 1
+
+
 def main(argv: list[str] | None = None) -> int:
     global _PRESENCE_ONLY
     parser = argparse.ArgumentParser(description="啟動 bot。")
@@ -29653,10 +29739,15 @@ def main(argv: list[str] | None = None) -> int:
         # 而不是每 5～300 秒重生一次註定被同一把鎖擋掉的子行程。
         return RC_ALREADY_RUNNING
     if getattr(lock, "degraded", False):
-        print("bot: single-instance lock unavailable, refusing concurrent state writes", file=sys.stderr)
+        # 判斷不出來有沒有別的實例（鎖呼叫本身壞了），不是「已有實例」。會寫狀態的
+        # bot 仍然不啟動，但**不得**回 `RC_ALREADY_RUNNING`：啟動器把那個 rc 當成
+        # 「重試沒有意義」而整個收工，一次無關的檔案系統問題就讓 bot 永遠起不來、
+        # 而且沒人會發現。回一般失敗，讓啟動器照退避重試，檔案系統恢復後自己接回來。
+        print("bot: single-instance lock unavailable, refusing concurrent state writes",
+              file=sys.stderr)
         if not _PRESENCE_ONLY:
             lock.release()
-            return RC_ALREADY_RUNNING
+            return RC_LOCK_UNAVAILABLE
 
     try:
         # 出圖批次的監督權。**這一把在單一實例閘之後、其他事情之前取**：拿不到
@@ -29763,7 +29854,10 @@ def _destructive_text_prefixes():
                 "session delete", "session reset", "allowdir remove",
                 "!c1_clear", "!c2_clear", "!c1_remove", "!c2_remove",
                 "!tp_clear", "!tp_remove", "!tn_clear", "!tn_remove",
-                "!c1_pop", "!c2_pop", "!tp_pop", "!tn_pop"}
+                "!c1_pop", "!c2_pop", "!tp_pop", "!tn_pop",
+                # 文字派送層的別名不在指令樹裡，`extras["bang"]` 只記得主名，所以要
+                # 自己列；`test_reply_confirm` 從 `on_message` 的分派推導出來對帳。
+                "!cfg_reset"}
     for command in commands:
         if not _requires_confirmation(command):
             continue

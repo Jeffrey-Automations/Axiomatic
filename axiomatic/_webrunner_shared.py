@@ -6781,6 +6781,18 @@ def wait_for_new_image(port, previous_src: str | None,
     return None
 
 
+def _png_rejection_reason(payload: bytes) -> str | None:
+    """Return a reason (bytes and length only) when `payload` is not a complete PNG,
+    or None when it is."""
+    if not payload.startswith(_run_progress.PNG_SIGNATURE):
+        return (f"no PNG signature (first bytes {payload[:8].hex() or '-'}, "
+                f"{len(payload)} bytes)")
+    if not payload.endswith(_run_progress.PNG_END):
+        return (f"truncated PNG: no IEND trailer (last bytes "
+                f"{payload[-12:].hex()}, {len(payload)} bytes)")
+    return None
+
+
 def download_image(port, src: str, save_path: Path) -> bool:
     """Fetch the image in-page, convert to base64, write to disk.
 
@@ -6823,8 +6835,12 @@ def download_image(port, src: str, save_path: Path) -> bool:
     # with how transport errors are handled).
     try:
         payload = base64.b64decode(b64, validate=True)
-        if not (payload.startswith(_run_progress.PNG_SIGNATURE)
-                and payload.endswith(_run_progress.PNG_END)):
+        # A rejection has to say why, or all three download retries quietly return False
+        # and afterwards nobody can tell "the site served another format" from "a
+        # truncated file". Only the leading / trailing bytes and the length are printed.
+        rejection = _png_rejection_reason(payload)
+        if rejection:
+            print(f"  [warn] download_image rejected the payload: {rejection}")
             return False
         save_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = tempfile.NamedTemporaryFile(dir=save_path.parent, delete=False)
@@ -7502,6 +7518,16 @@ def check_single_image_request(port, in_band: bool = True) -> bool:
     raw = None
     try:
         raw = SINGLE_IMAGE_REQUEST_FILE.read_bytes()
+    except OSError as error:
+        # Not readable (the bot is mid-`os.replace`, antivirus holds it, it was just
+        # deleted) is not a bad request, it is "not this turn". Treating it as a bad
+        # request would emit ok=false, leave the file in place (`raw` is None) and return
+        # True so the server re-polls at once — a locked file would become a busy loop
+        # with one failure event per turn. Return False so the caller backs off as usual.
+        print(f"check_single_image_request: request file not readable yet "
+              f"({type(error).__name__}); will retry", file=sys.stderr)
+        return False
+    try:
         text = raw.decode("utf-8")
         parsed = json.loads(text or "null")
         if isinstance(parsed, dict):
@@ -7924,9 +7950,9 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
         previous_src = new_src
         seen_srcs.append(new_src)
         staged = target.with_suffix(".part")
-        if download_image_with_retry(port, new_src, staged, max_retries=dl_max):
-            consecutive_fails = 0
-            fail_alert_sent = False
+        downloaded = download_image_with_retry(port, new_src, staged,
+                                               max_retries=dl_max)
+        if downloaded:
             # The content-level line of defence. Two byte-identical images within the same
             # character mean the site served an old result — before 2026-08-27 this had
             # **no symptom at all**, and was only discovered by comparing the hashes of the
@@ -7947,11 +7973,31 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
                 staged.unlink(missing_ok=True)
             else:
                 # Only a unique, complete image may become visible to crash recovery.
-                replace_retry(staged, target)
-                if digest:
-                    seen_digests.append(digest)
-                saved += 1
-                _run_progress.update_saved(saved)
+                # If it cannot be moved into place (antivirus or an indexer holds the
+                # file and the retries still end in `PermissionError`), only this image
+                # counts as a failed download: drop the `.part`, do not add to `saved`,
+                # and let the consecutive-failure count below handle it. This used to
+                # propagate, so one image's file lock took the whole batch down.
+                try:
+                    replace_retry(staged, target)
+                except OSError as error:
+                    print(f"  [warn] image {i} downloaded but could not be "
+                          f"moved into place ({type(error).__name__}, "
+                          f"errno={getattr(error, 'errno', None)}); counting it "
+                          f"as a failed download", file=sys.stderr)
+                    try:
+                        staged.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    downloaded = False
+                else:
+                    if digest:
+                        seen_digests.append(digest)
+                    saved += 1
+                    _run_progress.update_saved(saved)
+        if downloaded:
+            consecutive_fails = 0
+            fail_alert_sent = False
         else:
             snap(port, f"download_failed_{i:04d}")
             # The download goes through an in-page fetch; with the window gone it also just
@@ -8101,8 +8147,11 @@ def _commit_pop(real, decision, skip):
                 changes.append(None)
             else:
                 changes.append((_queue_hash(rows), _queue_hash(rest)))
+        # Later rows' checkpoints shift forward only when some queue really lost a row;
+        # shifting when nothing was popped would point a checkpoint at the previous row.
+        popped = any(change is not None for change in changes)
         record = {"committing": changes, "position": skip, "generation": GENERATION_IDENTITY,
-                  "next": _run_progress.after_pop(skip)}
+                  "next": _run_progress.after_pop(skip, shift=popped)}
         atomic_text(_run_progress.PROGRESS_FILE, json.dumps(record, ensure_ascii=False))
         _finish_pop(record)
         labels = ("prompt", "char1", "char2", "undesired")
@@ -8476,12 +8525,29 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                     break
                 with file_lock(TODO_FILE_1):
                     current = read_todo_characters(TODO_PROMPT_FILE)
-                    if skip >= len(current) or not _queue_consume.is_end_marker(current[skip]):
+                    if current != real_p:
+                        # The disk changed after the decision: nothing was consumed this
+                        # turn, so go back and decide again. Only a real difference loops
+                        # back — the next turn reads the new content, so it cannot spin.
                         continue
-                    current.pop(skip)
-                    write_todo_characters(TODO_PROMPT_FILE, current)
-                    print(f"  consumed 'end' line; {len(current)} prompt entries "
-                          f"remain in {TODO_PROMPT_FILE.name}")
+                    # `pair_todos` pads with the last entry, so the cursor may already be
+                    # past the real `end` row (`skip >= len(current)`); then the `end` the
+                    # decision saw is the last entry. This used to look only at
+                    # `current[skip]`, so a padded `end` made it `continue` with the disk
+                    # unchanged and the next turn reached the same decision — an endless
+                    # loop without a single sleep.
+                    end_index = min(skip, len(current) - 1)
+                    if _queue_consume.is_end_marker(current[end_index]):
+                        current.pop(end_index)
+                        write_todo_characters(TODO_PROMPT_FILE, current)
+                        print(f"  consumed 'end' line; {len(current)} prompt "
+                              f"entries remain in {TODO_PROMPT_FILE.name}")
+                    else:
+                        # Unreachable in theory (the disk is the copy the decision used);
+                        # if reached, still stop — never leave a loop with no progress.
+                        print(f"  WARN: 'end' sentinel not found at row "
+                              f"{end_index} of {TODO_PROMPT_FILE.name}; "
+                              f"stopping without consuming it", file=sys.stderr)
                 end_sentinel_hit = True
                 break
             attempted += 1

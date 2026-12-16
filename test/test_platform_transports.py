@@ -208,6 +208,17 @@ def test_a_code_block_that_spans_a_cut_is_closed_and_reopened():
     assert chunks[1].startswith("```py")
 
 
+def test_a_code_line_longer_than_the_limit_sends_no_empty_blocks():
+    """重開的分隔符號那一行不能當切點：否則會送出一則空區塊、一則孤零零的分隔符號，
+    而那個分隔符號又開一個新區塊把後面的文字吞掉。"""
+    chunks = cp.chunk_text("intro\n```python\nprint(1)\n" + "x" * 50 + "\n```\nend", 30)
+    assert "```python\n```" not in chunks
+    assert "```" not in chunks
+    assert all(c.count("```") % 2 == 0 for c in chunks)
+    assert "".join(chunks).count("x") == 50
+    assert chunks[-1].endswith("```\nend")
+
+
 def test_chunking_an_empty_string_sends_nothing():
     assert cp.chunk_text("   \n  ", 100) == []
 

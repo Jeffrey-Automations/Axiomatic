@@ -586,25 +586,59 @@ class _ProfileProcess:
         return str(self.directory)
 
 
-@pytest.mark.parametrize("override, config_edited, allowed", [
-    ("", False, True), ("v5", False, True), ("v4_5", False, False), ("", True, False),
-])
-def test_wake_checks_the_running_bot_before_starting_default_batch(
-        tmp_path, monkeypatch, override, config_edited, allowed):
+def _running_bot_after_edit(tmp_path, monkeypatch, override, edited):
+    """一個在跑的本專案 bot；`edited` 指出哪一份設定檔在它啟動**之後**被改寫過。
+
+    `edited`：`None`／`"generation"`（`generation_config.json`）／`"batch"`（`batch_config.json`，
+    任何一次 `/config set` 都會改寫它）。回 `(generation_config 路徑, bot 行程替身)`。
+    """
     import psutil
     path = tmp_path / "generation_config.json"
-    path.write_text(json.dumps({"active_profile": "v5", "profiles": {"v5": {}, "v4_5": {}}}),
-                    encoding="utf-8")
+    path.write_text(json.dumps({"active_profile": "v5", "profiles": {
+        "v5": {"settings": {"steps": 23}}, "v4_5": {"settings": {"steps": 28}}}}),
+        encoding="utf-8")
+    batch = tmp_path / "batch_config.json"
+    batch.write_text("{}", encoding="utf-8")
+    started = path.stat().st_mtime
+    os.utime(path, (started - (-10 if edited == "generation" else 10),) * 2)
+    os.utime(batch, (started - (-10 if edited == "batch" else 10),) * 2)
     target = tmp_path / "discord_bot.py"
     bot = _ProfileProcess(os.getpid() + 100, target, tmp_path)
     bot.environ = lambda: {sup.GENERATION_PROFILE_ENV: override}
-    bot.create_time = lambda: path.stat().st_mtime + (-1 if config_edited else 1)
+    bot.create_time = lambda: started
     monkeypatch.setattr(wa, "GENERATION_CONFIG_FILE", path)
     monkeypatch.setattr(wa, "_PROFILE_PROCESS_PATHS", (target,))
     monkeypatch.setattr(psutil, "process_iter", lambda **_kw: iter([bot]))
     monkeypatch.setattr(ia, "registered_tasks", lambda: list(_REGISTERED))
+    return path, bot
+
+
+@pytest.mark.parametrize("override, edited, allowed", [
+    ("", None, True), ("v5", None, True), ("v4_5", None, False),
+    # 2026-12-16：預設叫醒不看設定檔 mtime。改之前這兩格都被拒——bot 跑了一陣子、有人
+    # `/config set` 過一次（或手改過 generation_config.json），預設叫醒就永遠起不來。
+    ("", "generation", True), ("", "batch", True),
+    ("v4_5", "generation", False),     # 明確指定了別套的照樣擋
+])
+def test_wake_checks_the_running_bot_before_starting_default_batch(
+        tmp_path, monkeypatch, override, edited, allowed):
+    _running_bot_after_edit(tmp_path, monkeypatch, override, edited)
     seen = _record_wakes(monkeypatch)
     assert wa.main(["--batch-only"]) == (0 if allowed else 1)
+    assert bool(seen) is allowed
+
+
+@pytest.mark.parametrize("edited, allowed", [
+    (None, True),
+    ("generation", False),             # 點名要預設：行程比 profile 定義舊就證明不了它用的是哪一套
+    ("batch", True),                   # 批次參數改過不代表換了 profile
+])
+def test_naming_the_default_profile_still_requires_a_fresh_running_process(
+        tmp_path, monkeypatch, edited, allowed):
+    """`--profile NAME`（NAME 就是預設）保留 `generation_config.json` 的 mtime 判準。"""
+    _running_bot_after_edit(tmp_path, monkeypatch, "", edited)
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--batch-only", "--profile", "v5"]) == (0 if allowed else 1)
     assert bool(seen) is allowed
 
 
@@ -676,3 +710,43 @@ def test_known_module_with_unresolved_location_is_unknown(tmp_path, monkeypatch)
     proc = _ProfileProcess(os.getpid() + 100, ["python.exe", "-m", "discord_bot"], tmp_path)
     monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([proc]))
     assert wa._profile_processes() == ([], False)
+
+
+@pytest.mark.parametrize("unreadable", ["cmdline", "name"])
+def test_an_unidentifiable_python_process_does_not_block_the_default_wake(
+        monkeypatch, unreadable):
+    """認不出是誰的 Python 行程（別的帳號、系統、提權）不讓預設叫醒失敗（2026-12-16）。
+
+    改之前任何一支讀不到命令列的 Python 都讓掃描變成「不完整」，預設叫醒就被拒。排程工作是
+    `LeastPrivilege`、與叫醒的人同一個帳號，本專案行程的命令列一定讀得到。指定別套 profile
+    的嚴格掃描則照舊保守（`test_inaccessible_python_process_makes_scan_unknown`）。
+    """
+    import psutil
+    proc = _ProfileProcess(os.getpid() + 100, psutil.AccessDenied(123), Path.cwd())
+    if unreadable == "name":
+        proc.info["name"] = None
+    monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([proc]))
+    assert wa._profile_processes(default_wake=True) == ([], True)
+    assert wa._profile_processes() == ([], False), "嚴格掃描不得跟著放寬"
+    monkeypatch.setattr(ia, "registered_tasks", lambda: list(_REGISTERED))
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--batch-only"]) == 0
+    assert ia.BATCH_TASK[0] in seen
+
+
+def test_our_own_process_with_an_unreadable_profile_still_blocks_the_default_wake(
+        tmp_path, monkeypatch):
+    """已經認出是本專案的行程，卻讀不到它的環境變數：判不出它用哪一套，保守地拒絕。
+
+    這一格釘住放寬的邊界——「讀不到就略過」只適用於還沒認出身分的行程。
+    """
+    import psutil
+    _path, bot = _running_bot_after_edit(tmp_path, monkeypatch, "", None)
+
+    def _denied():
+        raise psutil.AccessDenied(bot.info["pid"])
+    bot.environ = _denied
+    assert wa._profile_processes(default_wake=True) == ([], False)
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--batch-only"]) == 1
+    assert not seen

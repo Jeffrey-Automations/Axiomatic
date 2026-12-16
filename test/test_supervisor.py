@@ -4952,5 +4952,135 @@ def test_the_bot_log_pump_prunes_by_age_only_when_asked(tmp_path, monkeypatch):
     assert b"\x00" not in (tmp_path / "on.log").read_bytes()
 
 
+
+# ---------------------------------------------------------------------------
+# 2026-12-16：殘留的 `webrunner.pid` 撞上被重用的 pid、pid 寫不進去、拒絕訊息進記錄檔
+# ---------------------------------------------------------------------------
+
+def _age_pid_file(path, seconds_before_this_process):
+    """把 pid 檔的 mtime 撥到本行程建立之前——等同「寫檔的是一個早就死掉的批次，
+    它的 pid 後來被本行程重用」。"""
+    import psutil  # noqa: PLC0415
+    started = psutil.Process(os.getpid()).create_time()
+    when = started - seconds_before_this_process
+    os.utime(path, (when, when))
+
+
+def test_a_pid_reused_after_a_crash_does_not_block_the_launcher(monkeypatch, tmp_path):
+    """崩潰／藍底當機之後留下的 pid 檔，pid 被一個無關的活行程重用：那是殘檔。
+
+    改之前只問「這個 pid 活著嗎」，於是開機自動啟動與手動啟動都**永遠**拒絕，直到有人
+    手動刪檔。用本行程當那個「重用了 pid 的無關行程」：它確實活著，而檔案比它舊。
+    """
+    module, _slot = _launcher_with_pid_file(monkeypatch, tmp_path,
+                                            str(os.getpid()).encode())
+    _age_pid_file(tmp_path / "webrunner.pid", 3600)
+    assert module._live_webrunner_pid() == (None, True)
+
+
+def test_a_pid_file_written_after_its_process_started_still_counts(monkeypatch, tmp_path):
+    """反方向：持有者先起來、檔案後寫（所有寫入端都是這個順序），那就是真的在跑。
+
+    沒有這一格的話，「永遠當成殘檔」也會讓上一支變綠，而那會在正式批次旁邊再起一個。
+    """
+    module, _slot = _launcher_with_pid_file(monkeypatch, tmp_path,
+                                            str(os.getpid()).encode())
+    assert module._live_webrunner_pid() == (os.getpid(), True)
+
+
+@pytest.mark.parametrize("probe", ["access-denied", "no-psutil"])
+def test_an_undecidable_start_time_keeps_the_pid_alive(monkeypatch, tmp_path, probe):
+    """讀不到建立時間（權限、沒有 psutil）：判不出是不是重用，照「還活著」處理。"""
+    import psutil  # noqa: PLC0415
+    module, _slot = _launcher_with_pid_file(monkeypatch, tmp_path,
+                                            str(os.getpid()).encode())
+    _age_pid_file(tmp_path / "webrunner.pid", 3600)
+    if probe == "access-denied":
+        def _denied(pid):
+            raise psutil.AccessDenied(pid)
+        monkeypatch.setattr(psutil, "Process", _denied)
+    else:
+        monkeypatch.setitem(sys.modules, "psutil", None)
+    assert module._live_webrunner_pid() == (os.getpid(), True)
+
+
+def test_a_pid_file_write_failure_reaches_the_spawn_guard(monkeypatch, tmp_path):
+    """`_save_pid` 寫不進去要丟出來，`stream_child` 的 spawn hook 保護才收得到子行程。
+
+    改之前它把 `OSError` 吞掉只印一行：hook 照常回來、Chrome 槽在 hook 裡就被放掉，批次
+    在沒有存活訊號的情況下照跑。`stream_child` 換成照它的契約呼叫 hook 的替身——**不起
+    真的 webrunner**（它一啟動就清掉全機 Chrome）；hook 丟例外時真的 `stream_child` 會
+    收屍，那一半由 `test_a_failing_spawn_hook_*` 那幾支對真子行程驗過。
+    """
+    module, slot = _launcher_with_pid_file(monkeypatch, tmp_path, None)
+    events = []
+    slot.release = lambda owner: events.append(("release", owner))
+
+    def _disk_full(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(module, "atomic_text", _disk_full)
+
+    class _Proc:
+        pid = 4242
+
+    def _stream(_cmd, _log, *, on_spawn, **_kwargs):
+        try:
+            on_spawn(_Proc())
+        except OSError:
+            events.append("hook raised")
+            raise
+        events.append("hook returned")
+        return 0
+
+    monkeypatch.setattr(module, "stream_child", _stream)
+    with pytest.raises(OSError):
+        module._supervise(
+            ["python", "-u", "webrunner.py"], "je", None,
+            backoff_min=5.0, backoff_max=300.0, healthy_sec=60.0,
+            rapid_threshold_sec=30.0, rapid_giveup=3, zero_progress_giveup=3)
+    assert events and events[0] == "hook raised", (
+        f"pid 檔寫不進去，spawn hook 卻正常回來了：{events}")
+    assert "hook returned" not in events
+    assert not (tmp_path / "webrunner.pid").exists()
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ((4242, True), "another generation run is alive (pid 4242)"),
+    ((None, False), "webrunner.pid exists but cannot be read"),
+])
+def test_the_preflight_refusal_reaches_the_log_file(monkeypatch, tmp_path, answer, reason):
+    """啟動前就發現已有批次（或判不出來）而拒絕：原因要進 `webrunner.log`，不只主控台。
+
+    開機自動啟動沒有人看主控台，改之前那一行只印在主控台（記錄檔還沒開）。拒絕的這一份
+    不得修剪記錄檔（它可能正被在跑的批次寫著），也不得吃掉 `--profile` 的一次性選擇。
+    """
+    module = _load_launcher(WEBRUNNER_LAUNCHER)
+    log_path = tmp_path / "webrunner.log"
+    ancient = "[01-01 00:00:00] 很久以前的一行\n"
+    log_path.write_text(ancient, encoding="utf-8")
+    monkeypatch.setattr(module, "WEBRUNNER_LOG", log_path)
+    monkeypatch.setattr(module, "LOCK_FILE", tmp_path / "test.lock")
+    monkeypatch.setattr(module, "acquire_single_instance_lock", lambda _p: _SpyLock())
+    monkeypatch.setattr(sys, "argv", [WEBRUNNER_LAUNCHER])
+    monkeypatch.setattr(module, "load_bot_config", lambda: {
+        "log_retention_days": 1.0, "webrunner_supervisor": {
+            "respawn_backoff_min_sec": 5, "respawn_backoff_max_sec": 300,
+            "healthy_threshold_sec": 60, "rapid_fail_threshold_sec": 30,
+            "rapid_fail_giveup_count": 3, "zero_progress_giveup_count": 3}})
+    monkeypatch.setattr(module, "_live_webrunner_pid", lambda: answer)
+
+    def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("拒絕啟動卻還是往下走了")
+
+    for name in ("_supervise", "stream_child", "apply_generation_selection"):
+        monkeypatch.setattr(module, name, _must_not_run)
+    assert module.main() == 1
+    text = log_path.read_text(encoding="utf-8")
+    assert reason in text and "refusing to start" in text, (
+        f"拒絕的原因沒有進記錄檔：{text!r}")
+    assert text.startswith(ancient), "拒絕啟動的那一份不該清記錄檔的舊行"
+
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -117,7 +117,9 @@ def atomic_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
     try:
         tmp.write_text(text, encoding=encoding)
         replace_retry(tmp, path)
-    except OSError:
+    except BaseException:
+        # 不只 OSError：無法編碼的文字（例如落單的代理字元）在暫存檔建好之後才丟
+        # `UnicodeEncodeError`。暫存檔名每次都不同，漏收一次就多留一個檔。
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

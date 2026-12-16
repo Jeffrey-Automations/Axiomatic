@@ -1279,10 +1279,16 @@ def main() -> int:
     try:
         ws.require_current_profile(ws.GENERATION_PROFILE)
         ws.require_expected_profile(ws.GENERATION_IDENTITY)
-        ws.publish_generation_identity(ws.GENERATION_IDENTITY)
     except (OSError, ValueError, ws.GenerationProfileChanged) as error:
         print(f"generation profile unavailable: {error}", file=sys.stderr)
         return ws.RC_PROFILE_CHANGED
+    # 發布身分寫不進去是一般的 I/O 失敗（磁碟滿、防毒鎖檔），不是「設定變了」：回 1 讓
+    # 監督者照退避重生。回 `RC_PROFILE_CHANGED` 的話兩支監督者都把它當成要人處理而停掉。
+    try:
+        ws.publish_generation_identity(ws.GENERATION_IDENTITY)
+    except OSError as error:
+        print(f"generation identity could not be published: {error}", file=sys.stderr)
+        return 1
     print("===== webrunner_je_only — pure je_web_runner driver =====")
     # 啟動當下的程式碼指紋，凍在這裡（import 都跑完了）。這一行是事後判讀
     # traceback 原始碼文字、以及回答「那個修正在這個行程裡生效了沒」的錨點——

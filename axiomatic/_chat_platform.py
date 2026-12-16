@@ -234,10 +234,15 @@ def chunk_text(text: str, limit: int) -> list[str]:
     limit = max(1, int(limit))
     chunks: list[str] = []
     rest = text
+    # 上一圈重開的分隔符號那一行的長度。這一圈不能切在它自己的換行上，否則一行
+    # 比上限還長的程式碼會先送出一則只有空區塊的訊息、再送一則孤零零的分隔符號，
+    # 而那個分隔符號又會把後面整段吞進新的區塊裡。
+    floor = 0
     while len(rest) > limit:
-        cut = rest.rfind("\n", 0, limit)
+        cut = rest.rfind("\n", floor, limit)
         if cut <= 0:
             cut = limit
+        floor = 0
         head, rest = rest[:cut], rest[cut:].lstrip("\n")
         reopen = _unclosed_fence(head)
         # **A reopen delimiter adds characters back to `rest`, so it must be
@@ -248,9 +253,13 @@ def chunk_text(text: str, limit: int) -> list[str]:
         # chunker is a pure string function and the next platform decides its own
         # limit. If it cannot make progress, give up the formatting — a message
         # getting out is always more important than a code block staying intact.
-        if reopen and len(reopen) + 1 < cut:
+        # The reopen line also must not take more than half of the next chunk: at
+        # a limit that small, reopening would only split the content into one
+        # character per message.
+        if reopen and 2 * (len(reopen) + 1) < cut:
             head = f"{head}\n{_CODE_FENCE}"
             rest = f"{reopen}\n{rest}"
+            floor = len(reopen) + 1
         chunks.append(head)
     if rest:
         chunks.append(rest)

@@ -267,7 +267,13 @@ def simulate(
 
         # step 4：end sentinel（只比對 prompt 欄、且非 fallback）。
         if not fb_p and prompt_entry.strip().lower() == end_token:
-            if skip and skip == produced:
+            # 與 run_batch 同一個條件：`attempted and total_saved == 0`（整輪一張都
+            # 沒存 → 不消耗 `end`，交給零產出 rc=3）。模型裡沒有填欄失敗，所以
+            # attempted == produced；fail_set 的批在對帳測試裡一律存 0 張，成功的批
+            # 存滿，所以「一張都沒存」⇔ 每一批都在 fail_set ⇔ skip == produced。
+            attempted = produced
+            saved_any = produced > skip
+            if attempted and not saved_any:
                 break
             # 從真實 p 移掉第一個 end 行。
             for idx, rp in enumerate(p):

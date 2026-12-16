@@ -906,10 +906,16 @@ def _node_tool(proc) -> str | None:
 def list_running_processes(*, for_presence: bool = False) -> list[str]:
     """診斷取所有行程名。活動偵測排除 Bot 自身與子孫，並辨認 Node CLI 入口。"""
     import psutil  # type: ignore
-    attrs = ["name", "pid", "ppid"] if for_presence else ["name"]
+    attrs = ["name", "pid", "ppid", "create_time"] if for_presence else ["name"]
     rows = [(proc, proc.info) for proc in psutil.process_iter(attrs=attrs)]
     excluded = set()
     if for_presence:
+        # Windows 的 ppid 在父行程結束後不會清掉，那個 PID 可能已經被別的行程
+        # 拿去用。只沿著「子行程比父行程晚出生」的邊走（與 psutil 的
+        # `Process.children()` 同一個判準），否則使用者自己開的工具會因為舊父
+        # PID 剛好被 bot 的某個子孫重用而被當成 bot 的子孫排除掉。
+        born = {info["pid"]: info.get("create_time") for _, info in rows
+                if info.get("pid")}
         children: dict[int, list[int]] = {}
         for _, info in rows:
             if info.get("pid") and info.get("ppid"):
@@ -917,9 +923,15 @@ def list_running_processes(*, for_presence: bool = False) -> list[str]:
         pending = [os.getpid()]
         while pending:
             pid = pending.pop()
-            if pid not in excluded:
-                excluded.add(pid)
-                pending.extend(children.get(pid, ()))
+            if pid in excluded:
+                continue
+            excluded.add(pid)
+            parent_born = born.get(pid)
+            for child in children.get(pid, ()):
+                child_born = born.get(child)
+                if (parent_born is None or child_born is None
+                        or child_born >= parent_born):
+                    pending.append(child)
     seen = set()
     for proc, info in rows:
         name = (info.get("name") or "").lower()

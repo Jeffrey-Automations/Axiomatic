@@ -104,13 +104,18 @@ def write_progress(prompt: str, char1: str, char2: str, undesired: str,
     _atomic_write(current)
 
 
-def after_pop(position: int) -> dict | None:
+def after_pop(position: int, *, shift: bool = True) -> dict | None:
+    """完成 `position` 那一列之後的檢查點：拿掉它，`shift` 時把後面的往前挪一格。
+
+    只有佇列**真的**少了一列才可以挪（`shift=True`）。沒有任何佇列被 pop 的時候
+    （例如產圖途中佇列被改過、這一列對不上），後面那些列的位置一個都沒變；照樣
+    往前挪的話，檢查點會對到它前一列，下一輪續跑就認錯角色。"""
     records = checkpoints()
     records.pop(position, None)
     if not records:
         return None
     for index, item in records.items():
-        if index > position:
+        if shift and index > position:
             item["position"] = index - 1
     first = records.pop(min(records))
     if records:

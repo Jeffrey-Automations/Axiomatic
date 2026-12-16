@@ -22,6 +22,7 @@ import random
 import re
 import sys
 import tempfile
+import threading
 import time
 import types
 from pathlib import Path, PureWindowsPath
@@ -10505,6 +10506,66 @@ def _run_supervisor_rounds(monkeypatch, clock, max_spawns, thresholds=None):
 
     asyncio.run(_body())
     return sent, spawns["n"]
+
+
+def test_the_supervisor_says_so_when_it_stops_because_another_run_is_alive(monkeypatch, capsys):
+    """重生前發現已經有批次在跑（或存活訊號判不出來）時收工是對的，但不能安靜收工：
+    頻道最後一句會停在「將在 N 秒後重新啟動」，之後那個批次崩了也沒人重生。"""
+    clock = _WallClockShift(monkeypatch, wall_step=0.0)
+
+    async def _no_launchers():
+        return [], True
+
+    monkeypatch.setattr(b, "_launcher_scan", _no_launchers)
+    monkeypatch.setattr(b, "_webrunner_alive", lambda: True)
+    sent, spawns = _run_supervisor_rounds(monkeypatch, clock, max_spawns=3)
+    assert spawns == 0
+    assert sent[-1] == "背景程式已在執行或無法確認狀態，暫停自動重啟。", sent
+    assert "not respawning" in capsys.readouterr().err
+
+
+def test_log_clear_does_not_block_the_event_loop_on_the_prune_lock(monkeypatch, tmp_path):
+    """依時間清記錄檔那一輪在工作執行緒裡握著 `_LOG_PRUNE_LOCK`。`/log clear` 跑在事件
+    迴圈上，阻塞式地等那把鎖會讓整個迴圈（含 gateway 心跳）停住；要馬上回「忙」、不動檔。
+
+    另一條執行緒握著鎖一秒才放：修正前這裡會卡滿一秒再把 log 截掉。"""
+    log, prev = tmp_path / "webrunner.log", tmp_path / "webrunner.prev.log"
+    monkeypatch.setattr(b, "WEBRUNNER_LOG", log)
+    monkeypatch.setattr(b, "WEBRUNNER_LOG_PREV", prev)
+    monkeypatch.setattr(b, "_webrunner_log_handle", None)
+    log.write_bytes(b"x" * 2048)
+    sent: list[str] = []
+
+    async def _reply(_message, text, **_kwargs):
+        sent.append(text)
+
+    monkeypatch.setattr(b, "safe_reply", _reply)
+    held, release = threading.Event(), threading.Event()
+
+    def _holder():
+        with b._LOG_PRUNE_LOCK:
+            held.set()
+            release.wait(1.0)
+
+    worker = threading.Thread(target=_holder, daemon=True)
+    worker.start()
+    assert held.wait(5)
+    try:
+        started = time.monotonic()
+        _sr_run(b.cmd_log_clear(types.SimpleNamespace()))
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        worker.join(5)
+    assert elapsed < 0.5, elapsed
+    assert log.stat().st_size == 2048
+    assert sent == ["log 正在整理中，請稍後再試。"], sent
+    # 鎖放掉之後照常清得掉，而且這一次沒有把鎖留在手上。
+    _sr_run(b.cmd_log_clear(types.SimpleNamespace()))
+    assert log.stat().st_size == 0
+    assert b._LOG_PRUNE_LOCK.acquire(blocking=False)
+    b._LOG_PRUNE_LOCK.release()
+
 
 
 def test_a_clock_jump_forward_cannot_disarm_the_rapid_fail_giveup(monkeypatch):

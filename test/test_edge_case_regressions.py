@@ -693,3 +693,162 @@ def test_prepend_during_generation_keeps_pending_pop_across_restart():
         assert h.read_lines("todo_prompt.md") == []
         assert h.read_lines("todo_character1.md") == []
         assert ran == ["a"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-16 審查修正的回歸測試
+# ---------------------------------------------------------------------------
+
+def test_padded_end_behind_the_cursor_stops_the_run_instead_of_spinning():
+    """游標已經走過 todo_prompt 的最後一列、而最後一列是 `end` 時，`pair_todos` 會用它補位。
+
+    修正前那個補位的 `end` 讓 run_batch 在佇列鎖裡讀到 `skip >= len(current)` 就
+    `continue`，而磁碟沒變、下一圈做出同一個決定——沒有進展也沒有睡眠的無限迴圈。
+    這裡用邊界暫停的呼叫次數當上限：超過就是在空轉。
+    """
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.write_queue("todo_prompt.md", ["P1", "P2", "P3"])
+        h.write_queue("todo_character1.md", ["a", "b", "c", "d"])
+        h.cfg_over["images_per_character"] = 10
+        h.gen_saved = 1   # 存了一張、未達門檻：保留在前端、游標越過
+        boundaries = {"n": 0}
+
+        def _boundary(_where):
+            boundaries["n"] += 1
+            if boundaries["n"] == 3:
+                # 兩列都被保留之後（skip == 2），使用者把 prompt 佇列改短、尾端放 `end`。
+                h.write_queue("todo_prompt.md", ["P1", "end"])
+            if boundaries["n"] > 20:
+                pytest.fail("run_batch 在補位的 `end` 上空轉")
+
+        h.patch("wait_if_paused", _boundary)
+        rc = _batch()
+        assert rc == 0
+        assert len(h.gen_calls) == 2
+        assert h.read_lines("todo_prompt.md") == ["P1"], "真正的 `end` 那一列要被消耗"
+        assert h.read_lines("todo_character1.md") == ["a", "b", "c", "d"]
+        assert any(kw.get("stopped_by_end") for kw in h.events_of("todo_done"))
+
+
+def test_a_file_lock_on_the_final_rename_counts_as_one_failed_download(tmp_path, monkeypatch):
+    """`.part` 搬不進最終檔名（重試用完仍是 PermissionError）只該算這一張下載失敗。
+
+    修正前 `replace_retry` 的例外直接穿出 generate_loop，一張圖的檔案鎖就讓整批收工。
+    """
+    prog_file = tmp_path / "webrunner_progress.json"
+    out_dir = tmp_path / "output" / "Amiya"
+    monkeypatch.setattr(rp, "PROGRESS_FILE", prog_file)
+    monkeypatch.setattr(ws, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(ws, "WEBRUNNER_PAUSE_FILE", tmp_path / "webrunner.pause")
+    monkeypatch.setattr(ws, "emit_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "snap", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "check_dom_request", lambda _p: None)
+    monkeypatch.setattr(ws, "check_single_image_request", lambda _p: False)
+    monkeypatch.setattr(ws, "get_main_image_src", lambda _p: None)
+    monkeypatch.setattr(ws.time, "sleep", lambda _s: None)
+
+    srcs = iter(["blob:a", "blob:b", "blob:c"])
+    monkeypatch.setattr(ws, "generate_one_image", lambda *_a, **_k: next(srcs))
+
+    def _dl(_port, src, save_path: Path, **_k):
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_bytes(rp.PNG_SIGNATURE + src.encode() + rp.PNG_END)
+        return True
+
+    real_replace = ws.replace_retry
+    calls = {"n": 0}
+
+    def _locked_once(source, target):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise PermissionError(13, "locked by another process")
+        real_replace(source, target)
+
+    monkeypatch.setattr(ws, "download_image_with_retry", _dl)
+    monkeypatch.setattr(ws, "replace_retry", _locked_once)
+    rp.write_progress("P1", "Amiya", "", "", "Amiya", 3)
+
+    cfg = {
+        "images_per_character": 3,
+        "inter_image_delay_sec": (0.0, 0.0),
+        "generate_max_retries": 1,
+        "generate_retry_delay_sec": (0.0, 0.0),
+        "download_max_retries": 1,
+        "consecutive_fail_abort": 3,
+    }
+    saved = ws.generate_loop(FakeBrowserPort(), "Amiya", cfg, 0.0, out_dir=out_dir)
+    assert saved == 2
+    assert len(list(out_dir.glob("*.png"))) == 2
+    assert list(out_dir.glob("*.part")) == [], "搬不進去的 .part 要被丟掉"
+    assert rp.read_progress()["saved"] == 2
+
+
+def test_a_commit_that_pops_nothing_does_not_shift_later_checkpoints():
+    """完成一列、但佇列在產圖途中被改得一列都沒 pop 時，後面那些列的檢查點不可以往前挪。
+
+    修正前 `_commit_pop` 無條件呼叫 `after_pop(skip)`，第 2 列的檢查點被改成第 1 列。
+    """
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        real = (["P1", "P2", "P3"], ["a", "b", "c"], [], [])
+        # 產圖途中第 1 列（P2 / b）被換掉：這一列對不上，什麼都不會 pop。
+        h.write_queue("todo_prompt.md", ["P1", "X2", "P3"])
+        h.write_queue("todo_character1.md", ["a", "y", "c"])
+        for position, (prompt, char1) in enumerate(zip(real[0], real[1])):
+            rp.write_progress(prompt, char1, "", "", char1, 10,
+                              generation=ws.GENERATION_IDENTITY, position=position)
+        decision = qc.decide(*real, *real, False, False, False, False, 1, 1)
+        assert decision.batch == ("P2", "b", "", "")
+
+        ws._commit_pop(real, decision, 1)
+
+        assert h.read_lines("todo_prompt.md") == ["P1", "X2", "P3"]
+        assert h.read_lines("todo_character1.md") == ["a", "y", "c"]
+        records = rp.checkpoints()
+        assert sorted(records) == [0, 2], records
+        assert records[2]["prompt"] == "P3"
+
+
+def test_a_rejected_png_payload_says_why(tmp_path, capsys):
+    """下載內容不是完整 PNG 時要印一行理由（開頭／結尾位元組與長度），不再安靜回 False。"""
+    import base64
+
+    class _Port:
+        TRANSPORT_ERRORS = (OSError,)
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def execute_async_script(self, *_a):
+            return "data:image/png;base64," + base64.b64encode(self.payload).decode()
+
+    target = tmp_path / "x.png"
+    assert ws.download_image(_Port(b"<html>nope</html>"), "blob:x", target) is False
+    first = capsys.readouterr().out
+    assert "no PNG signature" in first and "17 bytes" in first, first
+
+    truncated = rp.PNG_SIGNATURE + b"partial"
+    assert ws.download_image(_Port(truncated), "blob:y", target) is False
+    second = capsys.readouterr().out
+    assert "IEND" in second and f"{len(truncated)} bytes" in second, second
+    assert not target.exists()
+
+
+def test_an_unreadable_request_file_is_not_served_as_a_bad_request(tmp_path, monkeypatch):
+    """請求檔存在但讀不到（被握著、正在被換掉）時不可以發 ok=false、也不可以回 True。
+
+    回 True 會讓單圖伺服器立刻重 poll；`raw` 是 None 所以檔案不會被刪——鎖住的檔案
+    就變成沒有睡眠的空轉，每圈一則失敗事件。這裡用一個目錄冒充請求檔：`exists()`
+    為真、`read_bytes()` 丟 OSError。
+    """
+    req = tmp_path / "single_image_request.json"
+    req.mkdir()
+    monkeypatch.setattr(ws, "SINGLE_IMAGE_REQUEST_FILE", req)
+    served = []
+    monkeypatch.setattr(ws, "serve_single_image_request",
+                        lambda port, r, in_band=True: served.append(r))
+
+    assert ws.check_single_image_request(FakeBrowserPort(), in_band=False) is False
+    assert served == []
+    assert req.exists()

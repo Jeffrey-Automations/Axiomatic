@@ -250,6 +250,78 @@ def test_clear_writes_only_the_queue_it_was_given(queues, monkeypatch):
         assert path.read_text(encoding="utf-8") == "keep\n", path.name
 
 
+def _hold_queue_lock(seconds: float):
+    """另一條執行緒握著佇列鎖 `seconds` 秒（批次正在 pop 的那一瞬間）。回 `(started, thread)`。"""
+    import threading
+    from _shared_files import file_lock
+
+    started = threading.Event()
+
+    def _holder():
+        with file_lock(b.TODO_FILE_1):
+            started.set()
+            threading.Event().wait(seconds)
+
+    thread = threading.Thread(target=_holder, daemon=True)
+    thread.start()
+    assert started.wait(5)
+    return thread
+
+
+def test_clear_waits_for_the_queue_lock_instead_of_failing(queues, monkeypatch):
+    """事件迴圈上取佇列鎖的逾時是 0 秒；批次剛好握著時，清空要讓出迴圈等一下，
+    不是丟一個逾時例外變成「內部錯誤」。"""
+    queues.char1.write_text("Amiya\nTexas\n", encoding="utf-8")
+    sent = _replies(monkeypatch)
+    holder = _hold_queue_lock(0.3)
+    try:
+        _run(b.cmd_character_clear(_STRANGER, queues.char1))
+    finally:
+        holder.join(5)
+    assert queues.char1.read_bytes() == b""
+    assert sent[-1][0] == "cleared **角色1 佇列**", sent
+
+
+def test_a_failed_undo_keeps_its_entry_on_the_stack(queues, monkeypatch):
+    """寫回失敗時那一筆還是唯一的還原點：不得先 pop 掉。否則下一次 `/sys undo` 會跳過它、
+    還原更舊的那一筆，而這一筆的內容從此拿不回來。"""
+    queues.char2.write_text("old2\n", encoding="utf-8")
+    b.write_todo_entries(queues.char2, ["new2"])
+    queues.char1.write_text("old1\n", encoding="utf-8")
+    b.write_todo_entries(queues.char1, ["new1"])
+    assert [p for p, _ in b._UNDO_STACK] == [queues.char2, queues.char1]
+    sent = _replies(monkeypatch)
+    real_write = b._atomic_write_text
+
+    def _fail(*_args, **_kwargs):
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(b, "_atomic_write_text", _fail)
+    _run(b.cmd_undo(_STRANGER))   # 非擁有者拿到的是泛用句
+    assert "undo 寫回失敗" in sent[-1][0], sent
+    assert [p for p, _ in b._UNDO_STACK] == [queues.char2, queues.char1]
+    assert queues.char1.read_text(encoding="utf-8") == "new1\n"
+
+    monkeypatch.setattr(b, "_atomic_write_text", real_write)
+    _run(b.cmd_undo(_owner()))
+    assert queues.char1.read_text(encoding="utf-8") == "old1\n"
+    assert queues.char2.read_text(encoding="utf-8") == "new2\n"
+    assert [p for p, _ in b._UNDO_STACK] == [queues.char2]
+
+
+def test_undo_waits_for_the_queue_lock_instead_of_failing(queues, monkeypatch):
+    queues.char1.write_text("old1\n", encoding="utf-8")
+    b.write_todo_entries(queues.char1, ["new1"])
+    sent = _replies(monkeypatch)
+    holder = _hold_queue_lock(0.3)
+    try:
+        _run(b.cmd_undo(_owner()))
+    finally:
+        holder.join(5)
+    assert queues.char1.read_text(encoding="utf-8") == "old1\n", sent
+    assert not b._UNDO_STACK
+
+
 # ---------------------------------------------------------------------------
 # /config show
 # ---------------------------------------------------------------------------

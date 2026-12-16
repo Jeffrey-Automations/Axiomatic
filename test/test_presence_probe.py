@@ -1138,6 +1138,25 @@ def test_process_tree_excludes_bot_tools_only_from_presence(monkeypatch, tmp_pat
     assert pp.list_running_processes() == ["agy.exe", "claude.exe", "cmd.exe", "codex.exe"]
 
 
+def test_a_reused_parent_pid_does_not_hide_the_users_own_tool(monkeypatch, tmp_path):
+    import os
+    from types import SimpleNamespace
+
+    _claude_cfg(monkeypatch, tmp_path, {})
+    # 使用者的工具出生在 t=100，它原本的父行程已經結束；那個 PID 後來被 bot 的
+    # 瀏覽器子行程（t=200）重用。只看 ppid 會把它當成 bot 的子孫排除掉。
+    procs = [
+        SimpleNamespace(info={"pid": -10, "ppid": os.getpid(), "name": "chrome.exe",
+                              "create_time": 200.0}),
+        SimpleNamespace(info={"pid": -11, "ppid": -10, "name": "Claude.exe",
+                              "create_time": 100.0}),
+        SimpleNamespace(info={"pid": -12, "ppid": -10, "name": "agy.exe",
+                              "create_time": 300.0}),
+    ]
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(process_iter=lambda attrs: procs))
+    assert pp.probe_ai_tools() == {"claude": "Claude Code"}
+
+
 def test_desktop_and_node_detection_require_known_entry_points(monkeypatch, tmp_path):
     from types import SimpleNamespace
 

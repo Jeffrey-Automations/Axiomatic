@@ -121,7 +121,8 @@
    防止新舊設定合作。明確無效的設定停止啟動，缺檔則沿用預設。
    `active_profile` 是持久的預設值；`wake_autostart.py --profile NAME` 只管那一次叫醒，
    不改寫設定檔。不指定（或指定的就是預設）時，若本專案已有行程在跑，會先確認它們也用目前的
-   預設（`_uses_current_default`：覆寫變數、啟動後設定檔沒被改過），確認不了就不叫醒。批次監督者
+   預設（`_uses_current_default`）：不帶 `--profile` 時只擋明確覆寫成別套的行程、略過認不出身分的
+   Python 行程；明寫 `--profile <預設>` 時另外要求行程比 `generation_config.json` 新。確認不了就不叫醒。批次監督者
    在啟動時決定一次版本與模型清單（`/launcher start` 由 bot 以 `--profile`／`--models-json` 交棒），
    每次重生都經 `stream_child(extra_env=...)` 帶給子行程。指定非預設時，它驗證 NAME 與已註冊工作、確認本專案的 bot、批次與監督者已停止，再替
    每一筆要叫醒的工作的監督者原子寫一個一次性選擇檔（`_supervisor.write_generation_selection`；

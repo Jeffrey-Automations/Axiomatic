@@ -48,7 +48,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(rb, "PID_FILE", pid_file)
     assert rb.WEBRUNNER_PAUSE_FILE.parent == tmp_path
     assert rb.PID_FILE.parent == tmp_path
-    # 佇列快照是唯讀的，但沒必要在單元測試裡去讀正式佇列。
+    # 佇列快照會補寫上一輪沒寫完的 pop（不是唯讀的），單元測試不可以碰正式佇列。
     monkeypatch.setattr(rb, "run_preflight", lambda **kwargs: False)
     return tmp_path
 
@@ -240,3 +240,16 @@ def test_the_source_length_floor_fires_when_the_read_comes_back_empty(
         test_run_batch_never_names_a_webrunner_variant_directly()
     assert "讀取壞了" in str(excinfo.value), (
         f"紅的不是長度下限那一句，而是：{excinfo.value}")
+
+
+def test_a_busy_queue_lock_in_preflight_is_a_clean_failure(sandbox, monkeypatch, capsys):
+    """`run_preflight` 開頭會補寫上一輪沒寫完的 pop，所以會等佇列鎖（逾時丟
+    `TimeoutError`）。那是「現在讀不到」，要印一行、回非零，不是一整段 traceback。"""
+    def _busy(**_kwargs):
+        raise TimeoutError("file lock busy: todo_character1.md")
+
+    monkeypatch.setattr(rb, "run_preflight", _busy)
+    rc = _run(monkeypatch)
+    assert rc not in (0, None)
+    err = capsys.readouterr().err
+    assert "TimeoutError" in err

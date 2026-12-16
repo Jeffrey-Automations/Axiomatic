@@ -171,19 +171,29 @@ def _read_profile_config() -> tuple[bytes, dict]:
     return raw, data
 
 
-def _uses_current_default(proc, script: Path, cmdline: list[str]) -> bool:
-    """只對已核實屬於本專案的行程判斷。舊行程可能仍用編輯前的設定。"""
+def _uses_current_default(proc, script: Path, cmdline: list[str], *,
+                          check_config_age: bool = True) -> bool:
+    """只對已核實屬於本專案的行程判斷：它是不是照目前的預設跑。
+
+    兩種問法，嚴格程度不同（2026-12-16 修）：
+
+    * `check_config_age=True`（明確 `--profile NAME`、NAME 就是預設）：使用者點名要
+      NAME，所以要能**證明**在跑的行程也是 NAME。行程比 `generation_config.json` 舊的話，
+      它載入的可能是編輯前的 `active_profile`，判不出來 → 當作不是。
+    * `check_config_age=False`（沒帶 `--profile` 的叫醒）：只擋**明確**指定了別套的行程
+      （啟動參數 `--profile X` 或環境變數覆寫成 X，X 不是預設）。設定檔的 mtime 不算——
+      任何 `/config set` 都會改寫 `batch_config.json`，`generation_config.json` 也只有人手
+      改，拿 mtime 當證據會讓預設叫醒在 bot 跑了一陣子之後就永遠被拒。
+
+    `batch_config.json` 的 mtime 兩種問法都不看：它記的是批次參數，不是用哪一套 profile。
+    """
     if script.name == "wake_autostart.py":
         return False
     _, config = _read_profile_config()
     default = config.get("active_profile")
     if not default or default not in config["profiles"]:
         return False
-    started = proc.create_time()
-    if GENERATION_CONFIG_FILE.stat().st_mtime > started:
-        return False
-    batch = GENERATION_CONFIG_FILE.with_name("batch_config.json")
-    if batch.exists() and batch.stat().st_mtime > started:
+    if check_config_age and GENERATION_CONFIG_FILE.stat().st_mtime > proc.create_time():
         return False
     if script.name == "start_webrunner.py":
         for index, arg in enumerate(cmdline):
@@ -198,11 +208,27 @@ def _uses_current_default(proc, script: Path, cmdline: list[str]) -> bool:
     return not override or override == default
 
 
-def _profile_processes(*, allow_default: bool = False) -> tuple[list[int], bool]:
+def _profile_processes(*, allow_default: bool = False,
+                       default_wake: bool = False) -> tuple[list[int], bool]:
+    """本工作樹的 bot／批次／監督者／叫醒程序中，會擋住這次叫醒的那些 pid，以及掃得完不完整。
+
+    `default_wake=True` 是沒帶 `--profile` 的叫醒（隱含 `allow_default`），兩處放寬：
+
+    * 行程的 profile 只看明確覆寫，不看設定檔 mtime（`_uses_current_default`）。
+    * **認不出是誰**的 Python 行程（名稱、命令列讀不到）直接略過，不讓掃描變成不完整。
+      理由：排程工作是 `LeastPrivilege`、與叫醒的人同一個帳號，本專案的行程命令列一定
+      讀得到；讀不到的是別的帳號、系統或提權的行程，不可能是排程叫起來的監督者。把它們
+      算成「判不出來」的話，主機上任何一個無關的提權 Python 都會讓預設叫醒永遠失敗。
+      **已經認出是本專案的行程**之後再出錯（讀不到環境變數、工作目錄）仍然算不完整——
+      那是我們自己的行程，判不出它用哪一套就保守地拒絕。
+
+    指定別套 profile 與版本選單用嚴格的那一套：任何讀不到的 Python 行程都算不完整。
+    """
     try:
         import psutil
     except ImportError:
         return [], False
+    allow_default = allow_default or default_wake
     pids = []
     complete = True
     targets = {path.resolve() for path in _PROFILE_PROCESS_PATHS}
@@ -211,18 +237,20 @@ def _profile_processes(*, allow_default: bool = False) -> tuple[list[int], bool]
         for proc in psutil.process_iter(attrs=["pid", "name"]):
             if proc.info.get("pid") == os.getpid():
                 continue
+            ours = False                      # 命令列已經指向本專案的腳本或模組了嗎
             try:
                 name = proc.info.get("name")
                 if name is None:
-                    complete = False
+                    complete = complete and default_wake
                     continue
                 if not looks_like_python_process(name):
                     continue
                 cmdline = proc.cmdline()
                 if not cmdline:
-                    complete = False
+                    complete = complete and default_wake
                     continue
                 if cmdline_runs_script(cmdline, names):
+                    ours = True
                     script = Path(python_script_argument(cmdline).strip('"'))
                     if not script.is_absolute():
                         script = Path(proc.cwd()) / script
@@ -233,6 +261,7 @@ def _profile_processes(*, allow_default: bool = False) -> tuple[list[int], bool]
                                          for path in targets if path.is_relative_to(REPO_ROOT))
                     if module not in known_modules:
                         continue
+                    ours = True
                     script = Path(proc.cwd()).joinpath(*module.split(".")).with_suffix(".py")
                     if script.resolve() not in targets and not script.is_file():
                         complete = False
@@ -242,13 +271,15 @@ def _profile_processes(*, allow_default: bool = False) -> tuple[list[int], bool]
                         and script == Path(__file__).resolve()):
                     continue
                 if script in targets:
-                    if allow_default and _uses_current_default(proc, script, cmdline):
+                    if allow_default and _uses_current_default(
+                            proc, script, cmdline, check_config_age=not default_wake):
                         continue
                     pids.append(proc.info["pid"])
             except psutil.NoSuchProcess:
                 continue
             except (psutil.AccessDenied, OSError, ValueError):
-                complete = False
+                # 預設叫醒時，還沒認出是本專案的行程就讀不到 → 不是我們的（見 docstring）。
+                complete = complete and default_wake and not ours
     except (psutil.Error, OSError):
         complete = False
     return pids, complete
@@ -275,9 +306,9 @@ def _python_module_argument(cmdline: list[str]) -> str | None:
     return None
 
 
-def _require_compatible_profile(*, allow_default: bool) -> None:
+def _require_compatible_profile(*, allow_default: bool, default_wake: bool = False) -> None:
     # 執行中的監督者可能沿用上次指定的 profile。預設值無法證明它們會用同一套。
-    pids, complete = _profile_processes(allow_default=allow_default)
+    pids, complete = _profile_processes(allow_default=allow_default, default_wake=default_wake)
     if pids or not complete:
         raise RuntimeError("已有專案行程在使用其他設定，或無法確認行程狀態。"
                            "要沿用現有 bot 的生成設定請用 /run，要換設定請先全部停止。")
@@ -450,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
             selected = _prepare_profile(profile, targets)
         else:
             if not args.presence_only:
-                _require_compatible_profile(allow_default=True)
+                _require_compatible_profile(allow_default=True, default_wake=True)
             # 沒有指定 → 這次照預設。先前某次叫醒失敗留下、還沒過期的選擇不得冒出來。
             _discard_selections(targets)
     except (OSError, ValueError, RuntimeError) as error:

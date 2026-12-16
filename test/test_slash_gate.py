@@ -908,7 +908,11 @@ def test_degraded_lock_blocks_stateful_bot_before_login(monkeypatch, capsys):
     monkeypatch.setattr(b, "acquire_single_instance_lock", lambda path: lock)
     read_token = Mock(side_effect=AssertionError("unexpected login"))
     monkeypatch.setattr(b, "read_token", read_token)
-    assert b.main([]) == b.RC_ALREADY_RUNNING
+    rc = b.main([])
+    # 不啟動，但也不得回「已有實例」：啟動器看到那個 rc 會整個收工，一次暫時的
+    # 檔案系統問題就讓 bot 永遠起不來（`acquire_single_instance_lock` 的政策）。
+    from _supervisor import child_exit_is_fatal
+    assert rc != 0 and rc != b.RC_ALREADY_RUNNING and not child_exit_is_fatal(rc), rc
     read_token.assert_not_called()
     lock.release.assert_called_once_with()
     assert "lock unavailable" in capsys.readouterr().err

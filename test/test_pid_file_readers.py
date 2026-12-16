@@ -90,6 +90,9 @@ _NOT_THREE_WAY = {
         "讀不出來就不刪，本來就是保守的那一邊。",
     ("_webrunner_shared.py", "release_liveness_signal"):
         "同上，webrunner 那一側的擁有權比對。",
+    ("discord_bot.py", "_discard_stale_pid_file"):
+        "`_load_pid` 判定殘檔之後的刪除步驟：拿著鎖重讀一次，內容還是那一筆死掉的 pid "
+        "才刪。也是擁有權比對而不是存活判定；讀不出來、鎖拿不到一律不刪。",
     ("mutation_harness.py", "_batch_is_running"):
         "開發工具，不在產品路徑上。讀不出來時回 False（＝允許變異），但它上面還有"
         "一層 `_refuse_if_a_live_batch_would_reload`，而且變異腳本本來就只在人盯著"
@@ -530,3 +533,55 @@ def test_the_read_only_readers_do_not_touch_the_file(tmp_path, monkeypatch):
         assert target.exists(), (
             f"{module.__name__} 把 pid 檔刪掉了。唯讀的讀取端不得修復這個檔——"
             "它是別人的存活訊號。")
+
+
+# ---------------------------------------------------------------------------
+# bot 那一支：鎖只保護「刪殘檔」，不得決定存活判定
+# ---------------------------------------------------------------------------
+
+def _lock_that(on_enter):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _lock(_path, timeout=5.0):
+        on_enter()
+        yield
+    return _lock
+
+
+def test_a_busy_pid_lock_does_not_turn_the_bot_reader_undecidable(tmp_path, monkeypatch):
+    """事件迴圈上的檔案鎖逾時是 0 秒，寫入端剛好握著它時會丟 `TimeoutError`（`OSError`
+    的子類）。那不是「讀不出來」：存活訊號是原子替換寫成的，不拿鎖也讀得到完整的一份。
+    以前這一格回 `(None, False)` → `_webrunner_alive()` 保守說「在跑」→ 監督者安靜收工。"""
+    target = tmp_path / "webrunner.pid"
+    target.write_text("4321", encoding="utf-8")
+    monkeypatch.setattr(b, "WEBRUNNER_PID_FILE", target)
+
+    def _busy():
+        raise TimeoutError("file lock busy")
+    monkeypatch.setattr(b, "file_lock", _lock_that(_busy))
+
+    monkeypatch.setattr(b, "_pid_alive", lambda pid: pid == 4321)
+    assert b._load_pid() == (4321, True)
+    # 死掉的 pid 也判定得出來；鎖拿不到時只是這次不刪殘檔。
+    monkeypatch.setattr(b, "_pid_alive", lambda pid: False)
+    assert b._load_pid() == (None, True)
+    assert target.read_text(encoding="utf-8") == "4321"
+
+
+def test_the_bot_reader_only_deletes_the_stale_record_it_read(tmp_path, monkeypatch):
+    """讀檔與刪檔之間別人寫進新的存活訊號時不得刪；內容沒變才刪（正面對照）。"""
+    target = tmp_path / "webrunner.pid"
+    monkeypatch.setattr(b, "WEBRUNNER_PID_FILE", target)
+    monkeypatch.setattr(b, "_pid_alive", lambda pid: False)
+
+    target.write_text("4321", encoding="utf-8")
+    monkeypatch.setattr(b, "file_lock", _lock_that(
+        lambda: target.write_text("9999", encoding="utf-8")))
+    assert b._load_pid() == (None, True)
+    assert target.read_text(encoding="utf-8") == "9999"
+
+    target.write_text("4321", encoding="utf-8")
+    monkeypatch.setattr(b, "file_lock", _lock_that(lambda: None))
+    assert b._load_pid() == (None, True)
+    assert not target.exists()

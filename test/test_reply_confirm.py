@@ -54,13 +54,17 @@ def test_slash_confirmation_reuses_the_command_gate_at_click_time(monkeypatch):
         command = SimpleNamespace(qualified_name="macro delete")
         proxy = SimpleNamespace(finish=AsyncMock(), ack=AsyncMock())
         original = _interaction()
+        original.response.is_done = lambda: False
+        original.original_response = AsyncMock(return_value="confirm-message")
         original.command = command
         original.namespace = SimpleNamespace(name="sample")
         original.extras = {"proxy": proxy}
         views, checks, actions = [], [], []
-        async def reply(message, content=None, **kwargs):
+        async def send_message(content=None, **kwargs):
             views.append(kwargs["view"])
-            return None
+        original.response.send_message = send_message
+        async def reply(message, content=None, **kwargs):
+            raise AssertionError("first confirmation must answer the interaction itself")
         async def gate(checked):
             checks.append((checked.command, checked.user.id))
             checked.extras["proxy"] = proxy
@@ -71,6 +75,8 @@ def test_slash_confirmation_reuses_the_command_gate_at_click_time(monkeypatch):
         monkeypatch.setattr(bot, "_tree_check", gate)
         await bot._slash_run(original, handler, "sample")
         assert actions == checks == []
+        # 逾時要編輯的是這一則；沒有它，逾時之後按鈕永遠停在可按的樣子。
+        assert len(views) == 1 and views[0].message == "confirm-message"
         component = _interaction()
         component.response.is_done = lambda: True
         await views[0].confirm.callback(component)
@@ -112,3 +118,66 @@ def test_all_deletion_spellings_require_confirmation_and_previews_do_not():
         assert bot._requires_confirmation(SimpleNamespace(qualified_name=name)), name
     assert not bot._requires_confirmation(
         SimpleNamespace(qualified_name="dorossi workspace_clean"), SimpleNamespace(dry=True))
+
+
+def _dispatcher_alias_groups():
+    """從 `on_message` 的 `head in (…)` / `head == …` 推導出每一組文字指令別名。"""
+    import ast
+    from pathlib import Path
+    source = Path(bot.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    fn = next(node for node in ast.walk(tree)
+              if isinstance(node, ast.AsyncFunctionDef) and node.name == "on_message")
+    groups = []
+    for node in ast.walk(fn):
+        if not (isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+                and node.left.id == "head"):
+            continue
+        for op, comparator in zip(node.ops, node.comparators):
+            if isinstance(op, ast.In) and isinstance(comparator, (ast.Tuple, ast.Set, ast.List)):
+                names = [e.value for e in comparator.elts
+                         if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                if names:
+                    groups.append(names)
+    return groups
+
+
+def _covered_suffixes(head, prefixes):
+    return {prefix[len(head):] for prefix in prefixes
+            if prefix == head or prefix.startswith(head + " ")}
+
+
+def test_every_text_alias_of_a_destructive_command_also_asks_for_confirmation():
+    """別名不在指令樹裡（`extras["bang"]` 只記主名），所以 `!cfg_reset` 曾經繞過確認，
+    直接把設定檔重設。從派送層推導每一組別名：一組裡只要有一個需要確認，整組都要。"""
+    prefixes = bot._destructive_text_prefixes()
+    groups = _dispatcher_alias_groups()
+    # 正面對照：抽得到分派，而且至少有一組多名別名真的落在需要確認的範圍裡。
+    # 2026-12-16 實測 35 組；下限取一半多一點，抽取器壞掉時會先紅在這裡。
+    assert len(groups) >= 20, len(groups)
+    assert any(len(group) > 1 and any(_covered_suffixes(n, prefixes) for n in group)
+               for group in groups)
+    missing = []
+    for group in groups:
+        covered = [_covered_suffixes(name, prefixes) for name in group]
+        union = set().union(*covered)
+        for name, suffixes in zip(group, covered):
+            if union and suffixes != union:
+                missing.append((name, sorted(union - suffixes)))
+    assert not missing, missing
+
+
+def test_the_config_reset_alias_requires_confirmation(monkeypatch):
+    async def scenario():
+        replies = []
+
+        async def reply(message, text):
+            replies.append(text)
+
+        monkeypatch.setattr(bot, "_pending_confirmations", {})
+        monkeypatch.setattr(bot, "safe_reply", reply)
+        message = SimpleNamespace(author=SimpleNamespace(id=42), channel=SimpleNamespace(id=1))
+        assert not await bot._text_confirmation(message, "!cfg_reset")
+        assert replies and "60 秒內" in replies[-1]
+        assert await bot._text_confirmation(message, "!cfg_reset")
+    asyncio.run(scenario())
