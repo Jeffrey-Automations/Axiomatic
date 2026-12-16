@@ -1279,7 +1279,11 @@ def main() -> int:
     try:
         ws.require_current_profile(ws.GENERATION_PROFILE)
         ws.require_expected_profile(ws.GENERATION_IDENTITY)
-    except (OSError, ValueError, ws.GenerationProfileChanged) as error:
+    except (OSError, ws.GenerationProfileUnreadable) as error:
+        # 設定檔這一刻讀不到（暫時性），不是設定變了：回 1 讓監督者照退避重生。
+        print(f"generation profile unreadable: {error}", file=sys.stderr)
+        return 1
+    except (ValueError, ws.GenerationProfileChanged) as error:
         print(f"generation profile unavailable: {error}", file=sys.stderr)
         return ws.RC_PROFILE_CHANGED
     # 發布身分寫不進去是一般的 I/O 失敗（磁碟滿、防毒鎖檔），不是「設定變了」：回 1 讓

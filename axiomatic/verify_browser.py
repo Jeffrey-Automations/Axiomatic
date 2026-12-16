@@ -582,6 +582,9 @@ def _live_webrunner_pid() -> tuple[int | None, bool]:
     * 檔案**存在但讀不出來**（權限、IO 錯誤、內容不是合法 UTF-8）→ **判不出來**
       → `(None, False)`，呼叫端要讓位。
     * 檔案存在、讀得出來但不是數字 → 同上，判不出來。
+    * pid 活著、但那個行程是在檔案寫入**之後**才建立的 → pid 被重用，殘檔 →
+      `(None, True)`。判不出建立時間時照「活著」處理（`_pid_reused_since_written`，
+      與 `start_webrunner` 同名函式同一個判準）。
 
     `UnicodeDecodeError` 要單獨列：它是 `ValueError` 的子類、**不是** `OSError`，
     所以原本的 `except (FileNotFoundError, OSError)` 接不到它，內容不是合法 UTF-8
@@ -599,7 +602,34 @@ def _live_webrunner_pid() -> tuple[int | None, bool]:
         pid = int(raw)
     except ValueError:
         return None, False                   # 內容不是數字 → 判不出來
-    return (pid if _pid_alive(pid) else None), True
+    if not _pid_alive(pid) or _pid_reused_since_written(pid):
+        return None, True
+    return pid, True
+
+
+# 系統時鐘的小幅校正不該讓真正的持有者被判成「比檔案新」。
+_PID_REUSE_SLACK_SEC = 2.0
+
+
+def _pid_reused_since_written(pid: int) -> bool:
+    """`pid` 指向的行程是不是在 `webrunner.pid` 寫入**之後**才建立的（pid 被重用、檔案是殘檔）。
+
+    只有證明得出來才回 True；psutil 不在、`AccessDenied`、行程剛好消失、檔案 stat 不了一律回
+    False，交給呼叫端照「還活著」讓位。主機當機後殘檔留下、pid 被開機時別的行程拿走時，只問
+    「活著嗎」會讓這支驗證永遠回 SKIP。所有寫這個檔的人都在行程起來之後才寫，所以真正的持有者
+    一定比檔案老。與 `start_webrunner._pid_reused_since_written` 同一個判準（這支刻意自包含）。
+    """
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        return False
+    try:
+        written = WEBRUNNER_PID_FILE.stat().st_mtime
+        started = psutil.Process(pid).create_time()
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        return False
+    return started > written + _PID_REUSE_SLACK_SEC
+
 
 
 def _run_with_slot(label: str, run_fn) -> int:

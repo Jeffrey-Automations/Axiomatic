@@ -261,6 +261,8 @@ def test_the_scan_needs_the_binding_not_just_the_call():
 
 _LIVE_PID = 4242
 _DEAD_PID = 4243
+# 活著、但行程比 pid 檔晚出生：主機當機後殘檔留下、pid 被別的行程重用（2026-12-16）。
+_REUSED_PID = 4244
 
 
 class _RaisesOnRead:
@@ -311,11 +313,30 @@ _STATES = (
      lambda tmp: _write(tmp, str(_LIVE_PID).encode()), True, _LIVE_PID),
     ("死掉的 pid",
      lambda tmp: _write(tmp, str(_DEAD_PID).encode()), True, _DEAD_PID),
+    ("活著但比檔案晚出生（pid 被重用）",
+     lambda tmp: _write(tmp, str(_REUSED_PID).encode()), True, _REUSED_PID),
 )
 
 
 def _fake_alive(pid: int) -> bool:
-    return pid == _LIVE_PID
+    return pid in (_LIVE_PID, _REUSED_PID)
+
+
+class _FakePsutil:
+    """出生時間的替身：`_REUSED_PID` 比任何檔案都新，其餘都比檔案老。
+
+    不換的話 `_LIVE_PID`（4242）會去問真的行程表，而本機剛好有那個 pid 的話，答案就取決於
+    那個不相干的行程什麼時候起來的。"""
+
+    class Error(Exception):
+        pass
+
+    class Process:
+        def __init__(self, pid):
+            self._pid = pid
+
+        def create_time(self):
+            return 4.0e9 if self._pid == _REUSED_PID else 0.0
 
 
 def _ask_verify_browser(target, monkeypatch):
@@ -365,6 +386,7 @@ def _ask_everyone(build, tmp_path, monkeypatch):
     存活判定一律換成替身：這組測試**絕不碰真的 `webrunner.pid`**，也不去探測真的
     行程——本機常有跑了幾十小時的批次正在用那個檔。
     """
+    monkeypatch.setitem(sys.modules, "psutil", _FakePsutil)
     answers: dict[str, tuple[int | None, bool]] = {}
     targets = []
     for name, ask in _ASKERS:

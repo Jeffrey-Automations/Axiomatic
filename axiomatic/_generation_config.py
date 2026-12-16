@@ -40,6 +40,20 @@ class GenerationProfileChanged(RuntimeError):
     """A profile change requires stopping and restarting the generating processes."""
 
 
+class GenerationProfileUnreadable(GenerationProfileChanged):
+    """設定檔**這一刻讀不到**（`OSError`：編輯器存檔、防毒軟體握著），不是內容變了。
+
+    是 `GenerationProfileChanged` 的子類，所以只接父類的呼叫端（bot 的各個送出點）行為照舊；
+    批次的結束碼映射要**先**接這一類、回一般失敗碼 1，讓監督者照退避重生——兩支監督者都把
+    `RC_PROFILE_CHANGED`（7）當成需要人處理而停手，一次暫時性的讀檔失敗不該讓無人值守的
+    批次永久停下（2026-12-16）。
+    """
+
+
+# 讀不到設定檔時重讀的間隔（秒）。編輯器非原子存檔的空窗是毫秒級；事件迴圈上不睡，只立刻再讀一次。
+_REREAD_DELAYS = (0.05, 0.1, 0.2)
+
+
 @dataclass(frozen=True)
 class GenerationSettings:
     resolution: str = "Normal"
@@ -235,11 +249,36 @@ STARTUP_PROFILE_OVERRIDE = profile_override()
 GENERATION_PROFILE = load_generation_profile(profile=STARTUP_PROFILE_OVERRIDE)
 
 
-def require_current_profile(profile: GenerationProfile = GENERATION_PROFILE) -> None:
+def _on_event_loop() -> bool:
     try:
-        current = load_generation_profile(profile=STARTUP_PROFILE_OVERRIDE)
-    except (OSError, ValueError) as error:
-        raise GenerationProfileChanged("Generation profile is invalid; stop and restart both processes.") from error
+        import asyncio
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def require_current_profile(profile: GenerationProfile = GENERATION_PROFILE) -> None:
+    # 讀失敗先重讀幾次：編輯器存檔的那一瞬間可能讀到 `OSError`（共用違規）或半份 JSON
+    # （`ValueError`）。重讀之後仍是 `OSError` → 這一刻讀不到（`GenerationProfileUnreadable`，
+    # 批次回 rc=1）；仍是 `ValueError` → 內容真的壞了，照舊當成設定變更。
+    delays = (0,) if _on_event_loop() else _REREAD_DELAYS
+    last_error: Exception | None = None
+    for delay in (None, *delays):
+        if delay:
+            # 與 `_shared_files.replace_retry` 同一個寫法；事件迴圈上 `delays` 只有 0，不會等。
+            import threading
+            threading.Event().wait(delay)
+        try:
+            current = load_generation_profile(profile=STARTUP_PROFILE_OVERRIDE)
+            break
+        except (OSError, ValueError) as error:
+            last_error = error
+    else:
+        if isinstance(last_error, OSError):
+            raise GenerationProfileUnreadable(
+                "Generation profile could not be read right now; retry later.") from last_error
+        raise GenerationProfileChanged("Generation profile is invalid; stop and restart both processes.") from last_error
     if current != profile:
         raise GenerationProfileChanged("Generation profile changed; stop the batch and restart both processes.")
 

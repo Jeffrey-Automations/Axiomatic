@@ -77,7 +77,8 @@
   `webrunner_progress.json`、`webrunner_generation.json`。
 - **webrunner 回傳碼**：`0` 乾淨收工、`1` 無事可做、`2` session setup 失敗、`3` 零產出
   （`RC_ZERO_PROGRESS`）、`4` 被擋住不重生（`RC_GENERATION_BLOCKED`）、`5` 設定／憑證
-  還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）、`7` 生成設定讀不到或在執行中被換掉（`RC_PROFILE_CHANGED`，不重生、等人處理；上游用 6，這裡 5 與 6 已經有主）。常數在 `_supervisor.py`。
+  還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）、`7` 生成設定讀不到或在執行中被換掉（`RC_PROFILE_CHANGED`，不重生、等人處理；上游用 6，這裡 5 與 6 已經有主）。設定檔只是這一刻讀不到
+  （`GenerationProfileUnreadable`，例如編輯器存檔的空窗，重讀幾次仍是 `OSError`）時回一般失敗 `1`，照退避重生。常數在 `_supervisor.py`。
 - **bot 回傳碼**：`3` 已經有另一個實例在跑（`RC_ALREADY_RUNNING`）、`5` 設定還沒填
   （`RC_SETUP_INCOMPLETE`，非預設平台「沒有可用的 transport」也走這個碼）。兩者都讓
   監督啟動器直接收工，不進退避重試（`child_exit_is_fatal`）——否則一個沒設定好的平台

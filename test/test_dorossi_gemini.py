@@ -376,3 +376,20 @@ def test_silence_raises_the_callers_silence_error(monkeypatch):
     with pytest.raises(_Silence):
         _run(monkeypatch, make, silence_limit=0.05, silence_error=_Silence)
     assert made[0].kills >= 1
+
+
+def test_a_raising_progress_callback_does_not_end_the_gemini_stream():
+    """codex／claude 兩個 feed 都吞掉進度回呼的例外；這一支也要，否則一次即時預覽
+    的編輯失敗就讓整輪對話結束。"""
+    def explode(_text):
+        raise RuntimeError("preview edit failed")
+
+    state = GeminiStreamState()
+    for line in (
+        '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"hi"}}',
+        '{"event":"result","result":{"conversation_id":"sid-2","status":"SUCCESS","response":"hi there"}}',
+    ):
+        state.feed(line, explode)
+    assert state.answer == "hi there"
+    assert state.session_id == "sid-2"
+    assert state.status == "SUCCESS"

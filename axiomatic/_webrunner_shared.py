@@ -52,7 +52,8 @@ from pathlib import Path, PureWindowsPath
 from _batch_config import load_batch_config  # permitted passive shared loader
 from _generation_config import (
     GENERATION_PROFILE, MODELS_ENV, GenerationSettings, require_current_profile,
-    require_expected_profile, GenerationProfileChanged, publish_generation_identity,
+    require_expected_profile, GenerationProfileChanged, GenerationProfileUnreadable,
+    publish_generation_identity,
 )
 from _shared_files import file_lock, atomic_text, replace_retry
 import _run_progress  # permitted passive shared module (resume checkpoint)
@@ -8970,6 +8971,10 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                        total_pairs=last_pairs_len,
                        elapsed_sec=round(
                            time.monotonic() - schedule_start_mono, 1))
+    except GenerationProfileUnreadable as error:
+        # 設定檔這一刻讀不到，不是設定變了：一般失敗，讓監督者照退避重生。
+        print(f"generation profile unreadable: {error}", file=sys.stderr)
+        return 1
     except GenerationProfileChanged as error:
         print(f"generation profile changed: {error}", file=sys.stderr)
         return RC_PROFILE_CHANGED

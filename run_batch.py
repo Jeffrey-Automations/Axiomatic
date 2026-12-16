@@ -33,7 +33,8 @@ sys.path.insert(0, str(REPO_ROOT / "axiomatic"))
 from _process_control import _pid_alive  # noqa: E402
 from _shared_files import file_lock  # noqa: E402
 from _webrunner_shared import (  # noqa: E402
-    GENERATION_PROFILE, GENERATION_MODELS, GenerationProfileChanged, RC_PROFILE_CHANGED,
+    GENERATION_PROFILE, GENERATION_MODELS, GenerationProfileChanged,
+    GenerationProfileUnreadable, RC_PROFILE_CHANGED,
     WEBRUNNER_PAUSE_FILE,
     run_preflight,
 )
@@ -124,6 +125,10 @@ def main() -> int:
     try:
         if not run_preflight(oneshot_pending=False):
             return 0
+    except GenerationProfileUnreadable as error:
+        # 設定檔這一刻讀不到（暫時性），不是設定變了：一般失敗，稍後再試。
+        print(f"run_batch: {error}", file=sys.stderr)
+        return 1
     except GenerationProfileChanged as error:
         print(f"run_batch: {error}", file=sys.stderr)
         return RC_PROFILE_CHANGED

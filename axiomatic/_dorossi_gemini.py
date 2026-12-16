@@ -184,6 +184,16 @@ class GeminiStreamState:
         self.status = None
         self.errors = []
 
+    @staticmethod
+    def _notify(on_text, answer: str) -> None:
+        """進度回呼失敗絕不影響主串流（與 codex／claude 兩個 feed 同一條規則）。"""
+        if not on_text:
+            return
+        try:
+            on_text(answer)
+        except Exception:  # pylint: disable=broad-except  # nosec B110
+            pass  # 進度更新失敗絕不影響主串流
+
     def feed(self, raw: str, on_text=None) -> None:
         try:
             event = json.loads(raw)
@@ -207,8 +217,7 @@ class GeminiStreamState:
                 delta = step.get("text_delta")
                 if isinstance(delta, str) and delta:
                     self.answer += delta
-                    if on_text:
-                        on_text(self.answer)
+                    self._notify(on_text, self.answer)
             elif step.get("step_type") == "tool":
                 self.tool_active = step.get("state") == "ACTIVE"
             if step.get("state") == "DONE" and isinstance(step.get("usage"), dict):
@@ -228,8 +237,7 @@ class GeminiStreamState:
             response = result.get("response")
             if isinstance(response, str):
                 self.answer = response
-                if on_text:
-                    on_text(self.answer)
+                self._notify(on_text, self.answer)
             self.usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             error = result.get("error")
             if isinstance(error, str) and error:

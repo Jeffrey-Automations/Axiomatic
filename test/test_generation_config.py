@@ -277,6 +277,62 @@ def test_a_failed_identity_publish_is_an_ordinary_crash_not_a_profile_change(mon
     assert not sup.webrunner_exit_needs_human(rc), f"rc={rc} 會讓監督者停下來等人"
 
 
+def _load_failing(monkeypatch, errors):
+    """`load_generation_profile` 依序丟 `errors` 裡的例外，用完之後回正常的設定。"""
+    pending = list(errors)
+    real = gc.load_generation_profile
+
+    def load(*args, **kwargs):
+        if pending:
+            raise pending.pop(0)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "load_generation_profile", load)
+    monkeypatch.setattr(gc, "_REREAD_DELAYS", (0, 0, 0))
+    return pending
+
+
+def test_a_momentary_read_failure_is_retried(monkeypatch):
+    """編輯器存檔的那一瞬間讀到共用違規或半份 JSON，重讀一次就過，不得當成設定變更。"""
+    _load_failing(monkeypatch, [PermissionError(13, "sharing violation"),
+                                ValueError("half-written json")])
+    gc.require_current_profile(gc.GENERATION_PROFILE)
+
+
+def test_a_persistent_read_failure_is_unreadable_not_changed(monkeypatch):
+    """一直讀不到 → `GenerationProfileUnreadable`（仍是 `GenerationProfileChanged` 的子類，
+    bot 的送出點照舊接得到）；一直是壞內容 → 照舊是設定變更。"""
+    _load_failing(monkeypatch, [PermissionError(13, "denied")] * 10)
+    with pytest.raises(gc.GenerationProfileUnreadable):
+        gc.require_current_profile(gc.GENERATION_PROFILE)
+    _load_failing(monkeypatch, [ValueError("broken")] * 10)
+    with pytest.raises(gc.GenerationProfileChanged) as caught:
+        gc.require_current_profile(gc.GENERATION_PROFILE)
+    assert not isinstance(caught.value, gc.GenerationProfileUnreadable)
+
+
+def test_an_unreadable_profile_is_an_ordinary_crash_for_the_batch(monkeypatch):
+    """批次讀不到設定檔回 rc=1（照退避重生），不是讓監督者停手的 `RC_PROFILE_CHANGED`。"""
+    import webrunner_je_only as runner
+    import _supervisor as sup
+
+    def unreadable(*_a):
+        raise gc.GenerationProfileUnreadable("locked")
+
+    monkeypatch.setattr(ws, "require_current_profile", unreadable)
+    monkeypatch.setattr(runner, "start_driver", lambda: pytest.fail("browser must not start"))
+    rc = runner.main()
+    assert rc == 1
+    assert not sup.webrunner_exit_needs_human(rc)
+    with _RunBatchHarness() as harness:
+        harness.write_queue("todo_prompt.md", ["P"])
+        harness.write_queue("todo_character1.md", ["A"])
+        rc = ws.run_batch(FakeBrowserPort(), "e", "p", setup_fn=lambda: True,
+                          minimize_fn=lambda: None)
+        assert rc == 1
+        assert (harness.dir / "todo_prompt.md").read_text(encoding="utf-8") == "P\n"
+
+
 def test_batch_profile_drift_stops_without_consuming(monkeypatch):
     with _RunBatchHarness() as harness:
         harness.write_queue("todo_prompt.md", ["P"])

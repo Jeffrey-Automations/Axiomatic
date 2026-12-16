@@ -14895,10 +14895,35 @@ def _load_pid() -> tuple[int | None, bool]:
         print(f"webrunner pid file unreadable ({type(error).__name__}); "
               f"leaving it alone", file=sys.stderr)
         return None, False
-    if _pid_alive(pid):
+    if _pid_alive(pid) and not _pid_reused_since_written(pid):
         return pid, True
     _discard_stale_pid_file(pid)
     return None, True
+
+
+# 系統時鐘的小幅校正不該讓真正的持有者被判成「比檔案新」。
+_PID_REUSE_SLACK_SEC = 2.0
+
+
+def _pid_reused_since_written(pid: int) -> bool:
+    """`pid` 指向的行程是不是在 `webrunner.pid` 寫入**之後**才建立的（pid 被重用、殘檔）。
+
+    主機當機後殘檔留下、pid 被開機時別的行程拿走：只問「活著嗎」的話，`/run` 會說已經在跑、
+    監督者也不再重生，直到有人手動刪檔。所有寫這個檔的人（bot、啟動器、批次自己認領）都在
+    行程起來之後才寫，所以真正的持有者一定比檔案老。只有證明得出來才回 True；psutil 不在、
+    `AccessDenied`、檔案 stat 不了一律回 False（照「還活著」處理）。與
+    `start_webrunner._pid_reused_since_written` 同一個判準。
+    """
+    try:
+        import psutil  # noqa: PLC0415
+    except ImportError:
+        return False
+    try:
+        written = WEBRUNNER_PID_FILE.stat().st_mtime
+        started = psutil.Process(pid).create_time()
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        return False
+    return started > written + _PID_REUSE_SLACK_SEC
 
 
 def _discard_stale_pid_file(stale_pid: int) -> None:
