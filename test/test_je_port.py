@@ -341,3 +341,115 @@ def test_escape_reports_failure_when_both_paths_fail(monkeypatch):
     monkeypatch.setattr(wrapper, "execute_script",
                         lambda *_a: (_ for _ in ()).throw(RuntimeError("讀不到焦點")))
     assert je.port.press_escape() is False
+
+
+# ---------------------------------------------------------------------------
+# 登入出現人機驗證題：停下來等人，不重試、不重生
+# ---------------------------------------------------------------------------
+
+class _Box:
+    def click(self):
+        pass
+
+
+def _login_page(monkeypatch, *, challenge: bool, redirect: bool = False):
+    """把 `_do_login` 碰得到的東西全部換成替身；回傳一個記錄用的 dict。"""
+    seen = {"checks": 0, "snaps": []}
+    url = {"now": "https://example.invalid/login"}
+    monkeypatch.setattr(je.port, "current_url", lambda: url["now"])
+    monkeypatch.setattr(ws, "reject_cookies", lambda _port, timeout=0: None)
+    monkeypatch.setattr(je.port, "mouse_wiggle", lambda: None)
+    monkeypatch.setattr(je.port, "find_element_xpath", lambda _x: _Box())
+    monkeypatch.setattr(je.port, "execute_script", lambda *_a: None)
+    monkeypatch.setattr(je.port, "press_enter",
+                        lambda _el: url.update(now="https://example.invalid/image")
+                        if redirect else None)
+    monkeypatch.setattr(je, "human_type", lambda *_a, **_k: None)
+    monkeypatch.setattr(je, "human_pause", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "snap", lambda _p, tag: seen["snaps"].append(tag))
+
+    def visible(_port):
+        seen["checks"] += 1
+        return challenge
+
+    monkeypatch.setattr(ws, "login_challenge_visible", visible)
+    # 一次就判：predicate 成立回 True，否則當成逾時。
+    monkeypatch.setattr(je, "wait_until", lambda pred, **_k: bool(pred()))
+    return seen
+
+
+def test_a_login_challenge_stops_the_login_instead_of_reporting_a_failure(monkeypatch):
+    """送出之後畫面出了驗證題 → 丟 `LoginChallengeRequired`，不回 False。
+
+    回 False 的話 `with_retry` 會再送兩次帳密、setup 回 rc=2、監督者照退避重生，每隔
+    幾分鐘就對站方重送一次帳密而且永不停止（那正是修正前的行為）。"""
+    seen = _login_page(monkeypatch, challenge=True)
+    with pytest.raises(ws.LoginChallengeRequired):
+        je._do_login("someone@example.invalid", "pw")
+    assert seen["snaps"] == ["login_challenge"], seen
+    assert issubclass(ws.LoginChallengeRequired, ws.GenerationBlockedError), (
+        "要走 `run_batch` 的 rc=4（不重生）那條路")
+
+
+def test_without_a_challenge_a_stuck_login_is_still_an_ordinary_failure(monkeypatch):
+    """對照組：沒有驗證題、也沒轉址 → 照舊回 False（交給重試）。沒有這一支的話，
+    「一律丟例外」也會讓上一支變綠。"""
+    seen = _login_page(monkeypatch, challenge=False)
+    assert je._do_login("someone@example.invalid", "pw") is False
+    assert seen["checks"] >= 1, "根本沒有問過驗證題，對照組量不到東西"
+    assert seen["snaps"] == ["login_failed"], seen
+
+
+def test_a_redirect_wins_even_if_the_challenge_check_would_say_yes(monkeypatch):
+    """已經轉址就是登入成功；不能因為驗證題判斷而把成功當成要人處理。"""
+    _login_page(monkeypatch, challenge=True, redirect=True)
+    assert je._do_login("someone@example.invalid", "pw") is True
+
+
+def test_setup_does_not_retry_a_login_challenge(monkeypatch):
+    """`with_retry` 對 `GenerationBlockedError` 家族直接往上丟：重試只是再送一次帳密。"""
+    calls = []
+
+    def challenged(_email, _password):
+        calls.append(1)
+        raise ws.LoginChallengeRequired("登入出現人機驗證題")
+
+    monkeypatch.setattr(je, "login_if_needed", challenged)
+    monkeypatch.setattr(ws, "time", types.SimpleNamespace(
+        sleep=lambda _s: pytest.fail("不該等重試")))
+    with pytest.raises(ws.LoginChallengeRequired):
+        je._setup_session("someone@example.invalid", "pw")
+    assert calls == [1]
+
+
+def test_with_retry_still_retries_an_ordinary_exception(monkeypatch):
+    """對照組：一般例外照舊重試（`with_retry` 只對「重試沒用」的兩個家族讓路）。"""
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 2:
+            raise ValueError("暫時讀不到")
+        return True
+
+    monkeypatch.setattr(ws, "time", types.SimpleNamespace(sleep=lambda _s: None))
+    assert ws.with_retry("probe", flaky, max_attempts=3, sleep_range=(0, 0)) is True
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("answer, expected", [(True, True), (False, False),
+                                              (None, False), ("yes", False)])
+def test_the_challenge_probe_only_believes_a_literal_true(monkeypatch, answer, expected):
+    """包裝層讀不到時可能回 None；只有字面 `True` 才算「有題目」（誤判會讓批次停下來）。"""
+    monkeypatch.setattr(je.port, "execute_script", lambda *_a: answer)
+    assert ws.login_challenge_visible(je.port) is expected
+
+
+def test_the_challenge_scan_reuses_the_shared_visibility_predicate():
+    """題目框是否「看得見」走 `_JS_VISIBLE` 的 `onScreen`，不另抄一份判準，也只認驗證
+    服務的主機名（不讀頁面文字）。"""
+    js = ws._LOGIN_CHALLENGE_JS
+    assert js.startswith(ws._JS_VISIBLE)
+    body = js[len(ws._JS_VISIBLE):]
+    assert "onScreen(f)" in body
+    assert "hcaptcha" in body and "innerText" not in body

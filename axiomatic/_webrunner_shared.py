@@ -2852,7 +2852,10 @@ def with_retry(label: str, func, max_attempts: int = 3,
     for attempt in range(1, max_attempts + 1):
         try:
             result = func()
-        except BrowserGoneError:
+        except (BrowserGoneError, GenerationBlockedError):
+            # Both mean "a retry gets nowhere": a gone browser needs a respawn, a site block
+            # (a login captcha included) needs a human. Swallowing it and retrying would only
+            # submit the credentials again and look at the same challenge again.
             raise
         except Exception as error:  # pylint: disable=broad-except
             # Retrying once the window / session has vanished is pure waste (every setup step
@@ -3335,6 +3338,56 @@ class GenerationBlockedError(RuntimeError):
     the resume checkpoint are left untouched — once the user has dealt with it, `/run` picks
     up right where it left off.
     """
+
+
+class LoginChallengeRequired(GenerationBlockedError):
+    """The site put a human-verification challenge (an image captcha) in front of the login.
+    Automation cannot solve it; a human has to log in once by hand.
+
+    Subclassing `GenerationBlockedError` is deliberate: the wrap-up is exactly the same
+    (`run_batch` returns `RC_GENERATION_BLOCKED`, neither supervisor respawns, the queue and the
+    resume checkpoint are left alone). Treated as an ordinary login failure instead, `with_retry`
+    tries three times, setup returns False, the batch exits 2 and the supervisor respawns it
+    with backoff — and since each round takes a couple of minutes, well above the rapid-fail
+    threshold, **the credentials are resubmitted to the site every few minutes, forever**, while
+    the log blames "profile not logged in or credentials invalid". The credentials are fine;
+    what is missing is a `.chrome_profile/` that has been logged in once by a person.
+    """
+
+
+# After the login is submitted: is a **visible** human-verification challenge on screen? Only
+# the verification service's iframe counts (matched by host name, no page text is read), and it
+# has to be big enough: the invisible-mode iframe is always present at 0x0, and only a real
+# challenge shows a box of roughly 520x570 (measured: none exists before the submit). Hidden,
+# collapsed or off-screen frames do not count — that means the check passed in the background.
+_LOGIN_CHALLENGE_JS = _JS_VISIBLE + r"""
+const HOSTS = /(^|\.)(hcaptcha\.com|recaptcha\.net|challenges\.cloudflare\.com)$/i;
+for (const f of document.querySelectorAll('iframe')) {
+  let u;
+  try { u = new URL(f.getAttribute('src') || '', location.href); } catch (e) { continue; }
+  const google = /(^|\.)google\.com$/i.test(u.hostname) && u.pathname.indexOf('/recaptcha') === 0;
+  if (!HOSTS.test(u.hostname) && !google) continue;
+  if (!onScreen(f)) continue;
+  const r = f.getBoundingClientRect();
+  if (r.width >= 100 && r.height >= 100) return true;
+}
+return false;
+"""
+
+
+def login_challenge_visible(port) -> bool:
+    """Is a visible human-verification challenge box on screen (see `_LOGIN_CHALLENGE_JS`)?
+
+    Read-only and never raises on a transport hiccup (a gone session is escalated to
+    `BrowserGoneError` as usual). Anything it cannot decide reads as False: a false "needs a
+    human" would stop the batch, while a miss only falls back to the old "login redirect timed
+    out" path.
+    """
+    try:
+        return port.execute_script(_LOGIN_CHALLENGE_JS) is True
+    except port.TRANSPORT_ERRORS as error:
+        _note_transport_error("login challenge check", error)
+        return False
 
 
 def get_generation_block(port) -> dict | None:
@@ -9571,6 +9624,12 @@ def run_setup_verification(port, plan: VerifyPlan, *,
 
         print("VERIFY-SETUP: OK", flush=True)
         return 0
+    except LoginChallengeRequired as err:
+        # Same rc as a login failure (both stop at the login step), but the wording must tell
+        # them apart: here the credentials are fine, what is missing is a profile a person has
+        # logged in with by hand.
+        print(f"VERIFY-SETUP: FAIL 登入需要人工驗證（{err}）", flush=True)
+        return 4
     except Exception as err:  # pylint: disable=broad-except
         # `full_error_detail`：這個 try 的第一個陳述就是 `boot()`，所以 spawn 失敗會落在
         # 這裡——而 selenium 的 `WebDriverException` 把訊息存在 `self.msg`、`args` 是空的，

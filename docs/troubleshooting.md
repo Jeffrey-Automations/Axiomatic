@@ -73,6 +73,18 @@ selenium 的「Chrome instance exited」本身沒有原因）。
 監督器會退避重試；連續短命失敗達 `rapid_fail_giveup_count`，或連續零產出達上限時，會貼出警告並停止重生，避免無限迴圈。
 站方阻擋或設定未完成時，應先修正問題再重新啟動。
 
+### 登入出現人機驗證題（批次以 `4` 收工）
+
+全新的瀏覽器 profile 送出帳密之後，站方可能會跳出一道圖片驗證題。自動化解不了它，所以
+批次一看到這道題就停下來：拍一張 `login_challenge` 快照、以 `4` 收工、監督器**不會**重生；
+隔離驗證（`verify_browser.py`）的結果行寫「登入需要人工驗證」，與帳密無效分開。這時帳密
+並沒有錯，**不要**去改 `auth.md`——缺的是一份人親手登入過的 profile。
+
+處理方式是親手登入一次：先停掉批次（`/stop`），用 Chrome 開 repo 根目錄下的登入 profile
+（`chrome.exe --user-data-dir=<repo 根目錄>\.chrome_profile`），登入時把題目解掉、勾選
+「Remember me」，然後關掉這個 Chrome。之後重新 `/run`，紀錄裡會出現 `session restored`，
+不必再送帳密。一般的登入失敗（沒有驗證題、只是沒轉址）仍照舊重試與退避重生。
+
 ## `/run` 說「nothing would run」
 
 代表實際會跑的 pair 為 0：

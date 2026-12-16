@@ -566,8 +566,9 @@ On those platforms the command hints in the bot's replies are rewritten into the
    and reports.
 
 Return codes: `0` clean, `1` nothing to do, `2` session setup failed,
-`3` zero output, `4` blocked (do not respawn), `5` setup incomplete (do not
-respawn), `6` single-image server finished (respawn), `7` generation settings
+`3` zero output, `4` blocked (do not respawn; this includes a human-verification
+challenge at login, see [`docs/troubleshooting.md`](docs/troubleshooting.md)),
+`5` setup incomplete (do not respawn), `6` single-image server finished (respawn), `7` generation settings
 unavailable or changed mid-run (do not respawn), `8` queue reordered and the
 finished row could not be located (do not respawn; check the order with
 `/queue`). The constants live in `axiomatic/_supervisor.py`.

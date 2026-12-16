@@ -1109,9 +1109,18 @@ def _do_login(email: str, password: str) -> bool:
         port.click(submit_btn)
     else:
         port.press_enter(pw_box)
-    if wait_until(lambda: "/login" not in port.current_url(),
+    # A redirect or a human-verification challenge, whichever comes first. A challenge does not
+    # wait out the 30 seconds and is not retried: automation cannot solve it, and a retry only
+    # submits the credentials again (see `ws.LoginChallengeRequired`).
+    if wait_until(lambda: ("/login" not in port.current_url()
+                           or ws.login_challenge_visible(port)),
                   timeout=30, description="login redirect"):
-        return True
+        if "/login" not in port.current_url():
+            return True
+        ws.snap(port, "login_challenge")
+        raise ws.LoginChallengeRequired(
+            "the login shows a human-verification challenge that automation cannot pass; "
+            "log in once by hand in the .chrome_profile/ browser profile")
     ws.snap(port, "login_failed")
     return False
 

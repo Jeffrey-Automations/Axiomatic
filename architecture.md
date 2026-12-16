@@ -76,7 +76,7 @@
   `dom_request.json`、`webrunner.pause`、`webrunner.pid`、`events.ndjson`、
   `webrunner_progress.json`、`webrunner_generation.json`。
 - **webrunner 回傳碼**：`0` 乾淨收工、`1` 無事可做、`2` session setup 失敗、`3` 零產出
-  （`RC_ZERO_PROGRESS`）、`4` 被擋住不重生（`RC_GENERATION_BLOCKED`）、`5` 設定／憑證
+  （`RC_ZERO_PROGRESS`）、`4` 被擋住不重生（`RC_GENERATION_BLOCKED`；登入出現人機驗證題時丟的 `LoginChallengeRequired` 是它的子類，同樣走這個碼，`with_retry` 對這一族直接往上丟、不重送帳密）、`5` 設定／憑證
   還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）、`7` 生成設定讀不到或在執行中被換掉（`RC_PROFILE_CHANGED`，不重生、等人處理；上游用 6，這裡 5 與 6 已經有主）、`8` 產圖途中佇列被重排、剛完成的那一筆定位不出來（`RC_QUEUE_REORDERED`，不重生、等人處理；上游用 7，這裡 7 已經有主）。設定檔只是這一刻讀不到
   （`GenerationProfileUnreadable`，例如編輯器存檔的空窗，重讀幾次仍是 `OSError`）時回一般失敗 `1`，照退避重生。常數在 `_supervisor.py`。
 - **bot 回傳碼**：`3` 已經有另一個實例在跑（`RC_ALREADY_RUNNING`）、`5` 設定還沒填

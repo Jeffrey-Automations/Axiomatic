@@ -102,7 +102,7 @@ def vfy(request, monkeypatch, tmp_path):
     mod = _VARIANTS[request.param]
     env = types.SimpleNamespace(
         variant=request.param, mod=mod,
-        credentials_raise=None, spawn_raises=None, setup_ok=True,
+        credentials_raise=None, spawn_raises=None, setup_ok=True, setup_raises=None,
         areas=["#prompt"], gen_btn=object(), generate_result=(True, "verify.png"),
         capture_raises=False, quit_raises=False, tree={4321: 111.0},
         reaped_count=0,
@@ -157,6 +157,8 @@ def vfy(request, monkeypatch, tmp_path):
     def fake_setup(email, password):
         env.published_at_setup.append(wrapper.current_webdriver)
         env.setup_args.append((email, password))
+        if env.setup_raises is not None:
+            raise env.setup_raises
         return env.setup_ok
 
     monkeypatch.setattr(je, "start_driver", fake_start)
@@ -208,6 +210,8 @@ def _break(env, how: str) -> None:
         env.spawn_raises = RuntimeError("driver 起不來")
     elif how == "login":
         env.setup_ok = False
+    elif how == "login_challenge":
+        env.setup_raises = ws.LoginChallengeRequired("登入出現人機驗證題")
     elif how == "prompt_area":
         env.areas = []
     elif how == "generate_button":
@@ -223,6 +227,7 @@ _EXITS = [
     ("credentials", 2),
     ("spawn", 1),
     ("login", 4),
+    ("login_challenge", 4),
     ("prompt_area", 5),
     ("generate_button", 6),
     ("generate", 7),
@@ -262,6 +267,17 @@ def test_the_result_line_and_the_exit_code_always_agree(vfy, capsys, monkeypatch
     assert said_ok is (actual == 0), (
         f"rc={actual} 與結果行 {lines[0]!r} 對不起來")
     assert actual == rc
+
+
+def test_a_login_challenge_is_not_reported_as_bad_credentials(vfy, capsys):
+    """站方出了人機驗證題時帳密並沒有錯，缺的是一份人親手登入過的 profile。結果行要講出
+    這件事，不能沿用「profile 未登入或憑證無效」，否則照著去換密碼只是白忙；也不能落進
+    最外層的 rc=1（那是「driver 起不來」那一類）。"""
+    vfy.setup_raises = ws.LoginChallengeRequired("登入出現人機驗證題")
+    assert vfy.run() == 4
+    line = _result_lines(capsys)[0]
+    assert "人工驗證" in line, line
+    assert "憑證無效" not in line, line
 
 
 def test_a_failure_reason_is_carried_on_the_same_line(vfy, capsys):
