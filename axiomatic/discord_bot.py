@@ -314,6 +314,9 @@ from dorossi_backend import (
     # 本機帳本用量小計（今日／近 7 日／累計 ＋ 美元估算）——owner-only
     # `/dorossi tokens` 第一段的資料來源。
     dorossi_local_usage_totals,
+    dorossi_local_usage_by_model,
+    dorossi_compare_backends,
+    dorossi_recommend_model,
     # --- multi-session store --------------------------------------------------
     _dorossi_load_state,
     _dorossi_save_state,
@@ -13594,9 +13597,70 @@ def _render_dorossi_local_usage() -> str:
         "未知費用未列入金額，實際帳單依登入與計價方案而定。")
 
 
+def _usage_code_span(text: str) -> str:
+    """帳本裡的模型／後端名稱放進行內程式碼。值來自本機可手改的帳本，反引號換掉，
+    免得一個怪名字把後面整段的格式弄壞。"""
+    return "`" + str(text).replace("`", "ʼ") + "`"
+
+
+def _render_dorossi_model_breakdown(rows: list[dict]) -> tuple[str, str]:
+    """回傳 `(owner_text, generic_text)`：近 7 日各模型消耗統計（空字串＝無紀錄）。
+
+    `rows` 是 `dorossi_local_usage_by_model` 的結果（呼叫端在工作執行緒裡算好）。"""
+    if not rows:
+        return "", ""
+    owner_lines: list[str] = []
+    generic_lines: list[str] = []
+    for idx, row in enumerate(rows[:8], 1):
+        fail_note = f"｜失敗 {row['fails']}" if row["fails"] else ""
+        if row["usd"] > 0 or not row["unpriced"]:
+            cost_note = f"≈ US${row['usd']:,.2f}"
+            if row["unpriced"]:
+                cost_note += f"；{row['unpriced']} 輪費用未知"
+        else:
+            cost_note = "費用未知"
+        stats = (f"{row['rounds']} 輪｜{row['tokens']:,} tokens"
+                 f"（{cost_note}{fail_note}）")
+        owner_lines.append(f"- {_usage_code_span(row['model'])}：{stats}")
+        generic_lines.append(f"- 模型 #{idx}：{stats}")
+    return "\n".join(owner_lines), "\n".join(generic_lines)
+
+
+def _render_dorossi_backend_comparison(rows: list[dict]) -> tuple[str, str]:
+    """回傳 `(owner_text, generic_text)`：近 7 日各後端效率比較（少於兩個後端回空）。
+
+    `rows` 是 `dorossi_compare_backends` 的結果。**不印成功率**：失敗輪只有回報了用量
+    時才進帳本，而且只有部分後端會記失敗輪，各後端的比例互比會誤導，所以只列帳上的失敗輪數。"""
+    if len(rows) < 2:
+        return "", ""
+    owner_lines: list[str] = []
+    generic_lines: list[str] = []
+    for idx, row in enumerate(rows, 1):
+        fail_note = f"｜帳上失敗 {row['fails']} 輪" if row["fails"] else ""
+        stats = (f"{row['rounds']} 輪｜均耗 {row['avg_tokens']:,.0f} tokens/輪"
+                 f"｜快取命中 {row['cache_hit_rate'] * 100:.0f}%{fail_note}")
+        owner_lines.append(f"- {_usage_code_span(row['backend'])}：{stats}")
+        generic_lines.append(f"- 後端 #{idx}：{stats}")
+    return "\n".join(owner_lines), "\n".join(generic_lines)
+
+
+def _dorossi_ledger_sections(now: float) -> tuple[str, tuple[str, str], tuple[str, str]]:
+    """`/dorossi tokens` 裡讀本機帳本的三段，一次算完：(本機用量, 各模型, 各後端)。
+
+    **在工作執行緒裡跑**（`asyncio.to_thread`）。帳本最多約六千列，三段各讀一次在事件
+    迴圈上要上百毫秒，所以讀一次、在執行緒裡算。這個檔由修剪在事件迴圈上 `os.replace`，
+    執行緒正開著它時那次修剪會失敗——後果只是 stderr 一行，下一次追加就再修剪一次，
+    沒有資料遺失（追加不受讀取影響），代價比卡住事件迴圈小。"""
+    local = _render_dorossi_local_usage()
+    rows = dorossi_local_usage_by_model(now, window="last7d")
+    compared = dorossi_compare_backends(now, window="last7d", rows=rows)
+    return (local, _render_dorossi_model_breakdown(rows),
+            _render_dorossi_backend_comparison(compared))
+
+
 async def mcmd_tokens(message: discord.Message, rest: str) -> None:
-    """`/dorossi tokens`（限擁有者）：本機 Dorossi 用量、Codex 帳號額度
-    與 Antigravity 各模型群組的每週剩餘額度。
+    """`/dorossi tokens`（限擁有者）：本機 Dorossi 用量（含各模型消耗與後端效率比較）、
+    Codex 帳號額度、Antigravity 5 小時與每週剩餘額度，以及依剩餘額度推薦的模型。
 
     **帳號整體用量拿不到**：Claude 那邊的整體用量只有互動式的 `/usage` 指令看得
     到，非互動的 CLI（`-p` 印出模式）會把 `/usage` 當成給模型的話、根本沒有
@@ -13611,9 +13675,12 @@ async def mcmd_tokens(message: discord.Message, rest: str) -> None:
         await safe_reply(message, "用法：`/dorossi tokens`")
         return
 
-    codex_result, agy_result, claude_totals = await asyncio.gather(
+    now = time.time()
+    codex_result, agy_result, claude_totals, ledger = await asyncio.gather(
         _query_codex_account_usage(), _query_agy_account_usage(),
-        asyncio.to_thread(claude_local_usage_totals, time.time()))
+        asyncio.to_thread(claude_local_usage_totals, now),
+        asyncio.to_thread(_dorossi_ledger_sections, now))
+    local_usage, (model_owner, model_generic), (cmp_owner, cmp_generic) = ledger
     # 第一段是本程式自算的本機數字（見 `_render_dorossi_local_usage`），不是外部
     # CLI 的逐字輸出，所以不過濾。第二段走 `_format_codex_account_usage`，每個欄位
     # 也都是本程式自己組出來的受控數值，同樣不需要過濾。
@@ -13631,14 +13698,34 @@ async def mcmd_tokens(message: discord.Message, rest: str) -> None:
     codex_heading = _owner_detail(
         message, "**Codex 帳號額度**", "**後端帳號額度**")
     agy_heading = _owner_detail(
-        message, "**Antigravity 額度**", "**後端帳號額度**")
-    text = (
-        "**本機用量（本 bot 自身花費 · 估算美元）**\n"
-        + _render_dorossi_local_usage()
-        + "\n\n" + claude_note
-        + "\n" + claude_report
-        + "\n\n" + codex_heading + "\n" + codex_result
-        + "\n\n" + agy_heading + "\n" + agy_result)
+        message, "**Antigravity 額度（5 小時／每週）**", "**後端帳號額度（5 小時／每週）**")
+    sections = [
+        "**本機用量（本 bot 自身花費 · 估算美元）**\n" + local_usage,
+    ]
+    if model_owner:
+        sections.append(
+            "**近 7 日各模型消耗統計**\n"
+            + _owner_detail(message, model_owner, model_generic)
+        )
+    if cmp_owner:
+        sections.append(
+            "**近 7 日各後端表現比較**\n"
+            + _owner_detail(message, cmp_owner, cmp_generic)
+        )
+    sections.append(claude_note + "\n" + claude_report)
+    sections.append(codex_heading + "\n" + codex_result)
+    sections.append(agy_heading + "\n" + agy_result)
+    rec = dorossi_recommend_model(
+        codex_report=codex_result,
+        agy_report=agy_result,
+        claude_local=claude_totals,
+    )
+    if rec.get("recommended_pool") is not None:
+        sections.append(
+            "**依剩餘額度推薦模型**\n"
+            + _owner_detail(message, rec["reason_owner"], rec["reason_generic"])
+        )
+    text = "\n\n".join(sections)
     for chunk in _chunk_for_discord(text):
         await safe_reply(message, chunk)
 

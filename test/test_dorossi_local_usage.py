@@ -173,3 +173,238 @@ def test_cached_tokens_are_included(tmp_path):
     p = tmp_path / "usage.ndjson"
     _write(p, [{"ts": _NOW - 1, "in": 2, "cr": 1000, "cc": 300, "out": 20}])
     assert db.dorossi_local_usage_totals(_NOW, path=p)["today"]["tokens"] == 1322
+
+
+def test_usage_by_model_and_backend_comparison(tmp_path):
+    p = tmp_path / "usage.ndjson"
+    _write(p, [
+        {"ts": _NOW - 10, "backend": "claude_code", "model": "claude-opus-4-6",
+         "in": 100, "cr": 900, "cc": 0, "out": 200, "cost_usd": 1.2},
+        {"ts": _NOW - 20, "backend": "claude_code", "model": "claude-opus-4-6",
+         "in": 100, "cr": 400, "cc": 0, "out": 100, "cost_usd": 0.6, "fail": "TimeoutError"},
+        {"ts": _NOW - 30, "backend": "codex", "model": "gpt-5.4",
+         "in": 500, "cr": 500, "cc": 0, "out": 300, "cost_usd": 0.0, "cost_unknown": True},
+        {"ts": _NOW - 40, "backend": "gemini", "model": "gemini-4-neon-high",
+         "in": 200, "cr": 800, "cc": 0, "out": 400, "cost_usd": 0.02, "cost_unknown": True},
+        {"ts": _NOW - 10 * _DAY, "backend": "codex", "model": "gpt-5.4",
+         "in": 9999, "out": 1, "cost_usd": 0.0},
+    ])
+    by_model = db.dorossi_local_usage_by_model(_NOW, path=p, window="last7d")
+    assert [row["model"] for row in by_model] == [
+        "claude-opus-4-6", "gemini-4-neon-high", "gpt-5.4"
+    ]
+    assert by_model[0]["rounds"] == 2
+    assert by_model[0]["fails"] == 1
+    assert by_model[0]["tokens"] == 1800
+
+    compared = db.dorossi_compare_backends(_NOW, path=p, window="last7d")
+    by_backend = {row["backend"]: row for row in compared}
+    assert by_backend["claude_code"]["success_rate"] == 0.5
+    assert by_backend["codex"]["success_rate"] == 1.0
+    assert by_backend["gemini"]["cache_hit_rate"] == 0.8
+
+
+def test_recommend_model_ranks_by_bottleneck_and_flags_low_pools():
+    codex_report = "主要額度：已用 85%，重置 <t:1:R>\n次要額度：已用 20%，重置 <t:2:R>"
+    agy_report = (
+        "Gemini：5 小時剩餘 41%（重設 <t:1:R>）；本週剩餘 67%（重設 <t:2:F>）\n"
+        "Claude／GPT：5 小時剩餘 100%；本週剩餘 100%"
+    )
+    rec = db.dorossi_recommend_model(codex_report=codex_report, agy_report=agy_report)
+    assert rec["recommended_pool"] == "agy_claude_gpt"
+    assert [c["pool"] for c in rec["candidates"]] == ["agy_claude_gpt", "agy_gemini", "codex"]
+    assert rec["candidates"][2]["bottleneck"] == 15
+    assert rec["candidates"][2]["status"] == "緊繃"
+    assert "Codex" in rec["reason_owner"] and "偏緊" in rec["reason_owner"]
+    assert "Codex" not in rec["reason_generic"]
+    assert "Claude" not in rec["reason_generic"]
+
+
+def test_score_answer_comparison_ranks_models_and_skips_invalid_values():
+    result = db.dorossi_score_answer_comparison([
+        {"model": "Neon", "task": "review",
+         "scores": {"accuracy": 5, "completeness": 5, "actionability": 4,
+                    "risk_catching": 5, "conciseness": 4}},
+        {"model": "Codex", "task": "review",
+         "scores": {"accuracy": 5, "completeness": 4, "actionability": 5,
+                    "risk_catching": 4, "conciseness": 5}},
+        {"model": "Claude", "task": "review",
+         "scores": {"accuracy": 4, "completeness": 4, "actionability": 4,
+                    "risk_catching": 4, "conciseness": 4, "bad": 99}},
+        {"model": "Broken", "task": "review", "scores": {"accuracy": True, "completeness": 9}},
+    ])
+    assert result["winner"] == "Neon"
+    assert [r["model"] for r in result["ranking"]] == ["Neon", "Codex", "Claude"]
+    assert result["ranking"][0]["overall"] == 4.6
+
+
+def test_cc_round_info_and_record_usage_persist_backend_and_model(tmp_path, monkeypatch):
+    p = tmp_path / "usage.ndjson"
+    monkeypatch.setattr(db, "DOROSSI_USAGE_FILE", p)
+    info = db._dorossi_cc_round_info({
+        "total_cost_usd": 0.42,
+        "modelUsage": {
+            "claude-haiku-4-5": {"inputTokens": 10, "outputTokens": 5},
+            "claude-opus-4-6": {"inputTokens": 500, "cacheReadInputTokens": 200, "outputTokens": 100},
+        },
+    })
+    assert info["backend"] == "claude_code"
+    assert info["model"] == "claude-opus-4-6"
+    db._dorossi_record_usage(info)
+    db._dorossi_record_usage({
+        "in": 50, "cr": 10, "cc": 0, "out": 20, "cost_usd": 0.0,
+        "cost_unknown": True, "backend": "codex", "model": "gpt-5.4",
+    })
+    rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert rows[0]["backend"] == "claude_code" and rows[0]["model"] == "claude-opus-4-6"
+    assert rows[1]["backend"] == "codex" and rows[1]["model"] == "gpt-5.4"
+
+
+# ---- codex 的用量是整個 thread 的累計（2026-12-17 實測 codex-cli 0.177.4）---------
+#
+# 同一個 thread 連續三輪 `exec resume` 的 `turn.completed.usage`：output 5 → 10 → 15、
+# input 17142 → 34538 → 52188。直接記帳會把整段對話每一輪重算一次。
+
+_CODEX_TURNS = [
+    {"input_tokens": 17142, "cached_input_tokens": 9728, "output_tokens": 5},
+    {"input_tokens": 34538, "cached_input_tokens": 26867, "output_tokens": 10},
+    {"input_tokens": 52188, "cached_input_tokens": 44260, "output_tokens": 15},
+]
+
+
+def _ledger(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def test_codex_cumulative_usage_is_recorded_as_per_round_deltas(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DOROSSI_USAGE_FILE", tmp_path / "usage.ndjson")
+    monkeypatch.setattr(db, "_CODEX_USAGE_MARKS", {})
+    tid = "01a27fba-97ee-7420-934f-05e9bbf22670"
+    db._dorossi_record_codex_round(_CODEX_TURNS[0], thread_id=tid, resumed_id=None,
+                                   model="gpt-5.5")
+    for usage in _CODEX_TURNS[1:]:
+        db._dorossi_record_codex_round(usage, thread_id=tid, resumed_id=tid, model="gpt-5.5")
+    rows = _ledger(tmp_path / "usage.ndjson")
+    assert [r["out"] for r in rows] == [5, 5, 5]
+    assert [r.get("acct", "call") for r in rows] == ["call", "delta", "delta"]
+    # 三輪加起來＝最後一次回報的累計值，一個 token 都不多算。
+    last = _CODEX_TURNS[-1]
+    assert sum(r["cr"] for r in rows) == last["cached_input_tokens"]
+    assert sum(r["in"] for r in rows) == last["input_tokens"] - last["cached_input_tokens"]
+    assert all(r["backend"] == "codex" and r["model"] == "gpt-5.5"
+               and r["cost_unknown"] is True for r in rows)
+
+
+def test_codex_baselines_are_kept_in_memory_and_bounded(tmp_path, monkeypatch):
+    """這個 repo 沒有基準檔：每個 thread 的累計基準只留在記憶體，而且有上限。重啟之後第一個
+    resume 輪沒有基準，記 0（`base`），不重算整段對話。"""
+    monkeypatch.setattr(db, "DOROSSI_USAGE_FILE", tmp_path / "usage.ndjson")
+    monkeypatch.setattr(db, "_CODEX_USAGE_MARKS", {})
+    monkeypatch.setattr(db, "_CODEX_USAGE_MARKS_MAX", 2)
+    for tid in ("a", "b", "c"):
+        db._dorossi_record_codex_round(_CODEX_TURNS[0], thread_id=tid, resumed_id=None)
+    assert list(db._CODEX_USAGE_MARKS) == ["b", "c"]       # 最舊的那個被擠掉
+    db._dorossi_record_codex_round(_CODEX_TURNS[1], thread_id="a", resumed_id="a")
+    assert _ledger(tmp_path / "usage.ndjson")[-1]["acct"] == "base"
+
+
+def test_codex_round_usage_without_a_baseline_does_not_inflate():
+    info, mark = db._dorossi_codex_round_usage(
+        _CODEX_TURNS[2], thread_id="t", resumed_id="t", baseline=None)
+    assert info["acct"] == "base"
+    assert all(info[k] == 0 for k in ("in", "cr", "cc", "out"))
+    assert mark["sid"] == "t" and mark["out"] == 15       # 下一輪就有基準了
+    # 別的 thread 的基準不算數
+    other = dict(mark, sid="other")
+    info, _ = db._dorossi_codex_round_usage(
+        _CODEX_TURNS[2], thread_id="t", resumed_id="t", baseline=other)
+    assert info["acct"] == "base"
+
+
+def test_codex_round_usage_falls_back_to_the_report_when_a_counter_goes_back():
+    _, mark = db._dorossi_codex_round_usage(
+        _CODEX_TURNS[2], thread_id="t", resumed_id=None, baseline=None)
+    info, _ = db._dorossi_codex_round_usage(
+        _CODEX_TURNS[0], thread_id="t", resumed_id="t", baseline=mark)
+    assert info["acct"] == "reset" and info["out"] == 5
+
+
+def test_codex_round_usage_ignores_empty_or_malformed_usage():
+    for usage in (None, {}, "x", {"input_tokens": 0, "output_tokens": 0},
+                  {"input_tokens": True, "output_tokens": "9"}):
+        assert db._dorossi_codex_round_usage(
+            usage, thread_id="t", resumed_id=None, baseline=None) == (None, None)
+    info, _ = db._dorossi_codex_round_usage(
+        _CODEX_TURNS[0], thread_id="t", resumed_id=None, baseline=None, model=None)
+    assert "model" not in info                              # 沒指定就不編一個名字
+
+
+def test_rows_without_backend_or_model_still_count(tmp_path):
+    """這次改動之前的列只有 token 與金額（gemini 列另有 backend／model）。"""
+    p = tmp_path / "usage.ndjson"
+    _write(p, [
+        {"ts": _NOW - 1, "in": 10, "cr": 90, "cc": 0, "out": 5, "cost_usd": 0.5},
+        {"ts": _NOW - 2, "in": 1, "out": 1, "cost_usd": 0.1, "backend": "gemini",
+         "model": "gemini-3.8-flash-medium", "cost_unknown": True},
+        {"ts": _NOW - 3, "in": 1, "out": 1, "model": "gpt-5.5"},
+    ])
+    rows = {r["model"]: r for r in db.dorossi_local_usage_by_model(_NOW, path=p)}
+    assert rows["claude_code:default"]["tokens"] == 105
+    assert rows["claude_code:default"]["backend"] == "claude_code"
+    assert rows["gemini-3.8-flash-medium"]["backend"] == "gemini"
+    assert rows["gpt-5.5"]["backend"] == "codex"
+    totals = db.dorossi_local_usage_totals(_NOW, path=p)
+    assert sum(r["tokens"] for r in rows.values()) == totals["today"]["tokens"]
+
+
+def test_backend_comparison_reuses_rows_instead_of_reading_again(tmp_path):
+    p = tmp_path / "usage.ndjson"
+    _write(p, [{"ts": _NOW - 1, "backend": "codex", "in": 1, "out": 1},
+               {"ts": _NOW - 1, "in": 1, "cr": 3, "out": 1}])
+    rows = db.dorossi_local_usage_by_model(_NOW, path=p)
+    missing = tmp_path / "nope.ndjson"
+    compared = db.dorossi_compare_backends(_NOW, path=missing, rows=rows)
+    assert {r["backend"] for r in compared} == {"codex", "claude_code"}
+
+
+def test_the_default_ledger_path_is_read_at_call_time(tmp_path, monkeypatch):
+    p = tmp_path / "usage.ndjson"
+    _write(p, [{"ts": _NOW - 1, "backend": "codex", "model": "m", "in": 7, "out": 0}])
+    monkeypatch.setattr(db, "DOROSSI_USAGE_FILE", p)
+    assert db.dorossi_local_usage_by_model(_NOW)[0]["tokens"] == 7
+
+
+def test_recommendation_reads_what_the_real_formatters_print():
+    """推薦段是從兩份額度報告的**文字**還原數字的，所以要拿真的格式化函式的輸出來驗：
+    哪天報告的措辭改了，推薦會安靜地消失，只有這一支會紅。"""
+    import discord_bot as b
+    from _dorossi_gemini import parse_agy_usage_report
+    codex_text = b._format_codex_account_usage(
+        {}, {"rateLimits": {"primary": {"usedPercent": 85, "resetsAt": 1},
+                            "secondary": {"usedPercent": 20, "resetsAt": 2}}})
+    assert db.extract_codex_quota_from_report(codex_text) == {"five_hour": 15, "weekly": 80}
+    agy_text = parse_agy_usage_report(
+        "Gemini Models\tWeekly Limit Remaining\t67%\t2026-12-21T13:16:58Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t41%\t2026-12-16T17:18:45Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n")
+    quotas = db.extract_agy_quota_from_report(agy_text)
+    assert quotas["gemini"]["five_hour"]["remaining"] == 41
+    assert quotas["gemini"]["weekly"]["remaining"] == 67
+    assert quotas["claude_gpt"] == {"five_hour": {"remaining": 100, "reset_epoch": None}}
+    rec = db.dorossi_recommend_model(codex_report=codex_text, agy_report=agy_text)
+    assert rec["recommended_pool"] == "agy_claude_gpt"
+    # 查詢失敗的那句話不是額度
+    assert db.dorossi_recommend_model(
+        codex_report="查詢失敗，請確認 Codex CLI 已登入。",
+        agy_report="查詢未提供此後端額度。")["recommended_pool"] is None
+
+
+def test_round_info_and_record_keeps_the_claude_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DOROSSI_USAGE_FILE", tmp_path / "usage.ndjson")
+    db._dorossi_round_info_and_record({
+        "total_cost_usd": 0.1, "usage": {"input_tokens": 3, "output_tokens": 4},
+        "modelUsage": {"claude-opus-5-5": {"inputTokens": 3, "outputTokens": 4}},
+    })
+    row = _ledger(tmp_path / "usage.ndjson")[0]
+    assert row["backend"] == "claude_code" and row["model"] == "claude-opus-5-5"

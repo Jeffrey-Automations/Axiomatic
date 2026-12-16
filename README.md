@@ -644,8 +644,10 @@ comes back on its own — `/dorossi queue show` lists parked turns and
 
 `/dorossi ai` accepts `claude`, `codex`, or `gemini`. Gemini uses a signed-in
 Antigravity CLI (`agy`) and requires `dorossi_cc_tools=full`; its tool isolation
-cannot be guaranteed in `off` mode. `/dorossi tokens` shows its reported quota
-alongside local token usage. When an autonomous loop reaches the plan usage
+cannot be guaranteed in `off` mode. `/dorossi tokens` shows the local token
+usage (with the last 7 days per model and a per-backend comparison), each
+backend account's 5-hour and weekly remaining quota, and which backend to prefer
+given what is left. When an autonomous loop reaches the plan usage
 limit, it saves the interrupted round, releases its slot, and resumes at the
 scheduled time. It can resume after a bot restart when the platform can recover
 the original message; otherwise use `/dorossi session continue`. `/dorossi yield`

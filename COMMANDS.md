@@ -412,7 +412,7 @@ token 不接問題就只是改設定，不會送出一輪。
 - `/dorossi retry [session]` — 重試上一個提問（可能跑很久）
 - `/dorossi running` — 正在執行的工作與同時執行上限（誰在跑、跑多久、在等空位、在等網路恢復還是在跑）
 - `/dorossi status` — 執行期狀態
-- `/dorossi tokens` — 查詢帳號用量
+- `/dorossi tokens` — 查詢帳號用量（含近 7 日各模型消耗與各後端比較、後端帳號的 5 小時與每週剩餘額度，以及依剩餘額度推薦的後端）
 - `/dorossi workspace_clean [dry] [days]` — 清理舊的工作目錄
 - `/dorossi yield [target]` — 讓自走任務提交手上的進度後暫停、交出編輯權（另一位編輯者接手改同一批檔案時用；之後 `/dorossi session continue` 接回來）
 

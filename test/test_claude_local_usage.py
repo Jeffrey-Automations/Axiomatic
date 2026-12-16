@@ -120,3 +120,49 @@ def test_tokens_handler_includes_external_usage_without_bot_ledger_writes(monkey
     asyncio.run(b.mcmd_tokens(msg, ""))
     assert "1,234,567" in "\n".join(replies)
     assert "勿與上方加總" in "\n".join(replies)
+
+
+def test_tokens_handler_reads_the_bot_ledger_off_the_event_loop(monkeypatch):
+    """帳本三段在工作執行緒裡讀（`asyncio.to_thread`），而且只讀一次。"""
+    import threading
+    calls = []
+
+    def sections(now):
+        calls.append(threading.current_thread() is threading.main_thread())
+        return ("bot 用量", ("- `m`：1 輪", "- 模型 #1：1 輪"),
+                ("- `a`：x\n- `b`：y", "- 後端 #1：x\n- 後端 #2：y"))
+
+    async def query():
+        return "查詢失敗"
+    replies = []
+
+    async def reply(_message, text):
+        replies.append(text)
+    monkeypatch.setattr(b, "claude_local_usage_totals", lambda now: {"available": False})
+    monkeypatch.setattr(b, "_query_codex_account_usage", query)
+    monkeypatch.setattr(b, "_query_agy_account_usage", query)
+    monkeypatch.setattr(b, "_dorossi_ledger_sections", sections)
+    monkeypatch.setattr(b, "safe_reply", reply)
+    msg = types.SimpleNamespace(author=types.SimpleNamespace(id=b.OWNER_USER_ID))
+    asyncio.run(b.mcmd_tokens(msg, ""))
+    assert calls == [False]
+    text = "\n".join(replies)
+    assert "bot 用量" in text and "- `m`：1 輪" in text and "- `b`：y" in text
+
+
+def test_usage_breakdowns_render_honestly():
+    model_rows = [{"model": "x`y", "rounds": 3, "tokens": 1500, "usd": 1.0,
+                   "unpriced": 1, "fails": 0}]
+    owner, generic = b._render_dorossi_model_breakdown(model_rows)
+    assert owner == "- `xʼy`：3 輪｜1,500 tokens（≈ US$1.00；1 輪費用未知）"
+    assert generic == "- 模型 #1：3 輪｜1,500 tokens（≈ US$1.00；1 輪費用未知）"
+    assert b._render_dorossi_model_breakdown([]) == ("", "")
+    cmp_rows = [{"backend": "claude_code", "rounds": 4, "fails": 1, "avg_tokens": 10.0,
+                 "cache_hit_rate": 0.5, "success_rate": 0.75},
+                {"backend": "codex", "rounds": 2, "fails": 0, "avg_tokens": 5.0,
+                 "cache_hit_rate": 0.0, "success_rate": 1.0}]
+    owner, generic = b._render_dorossi_backend_comparison(cmp_rows)
+    assert "成功率" not in owner                    # 各後端記失敗輪的方式不同，比例不能互比
+    assert "帳上失敗 1 輪" in owner and owner.count("帳上失敗") == 1
+    assert "codex" not in generic and "claude" not in generic
+    assert b._render_dorossi_backend_comparison(cmp_rows[:1]) == ("", "")

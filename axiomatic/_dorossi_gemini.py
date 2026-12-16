@@ -16,31 +16,85 @@ from _process_control import kill_child_process_tree
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash-medium"
 
 
-def parse_agy_usage_report(report: str) -> str:
-    """Render only validated quota fields from `agy -p /usage`."""
-    quota_labels = {
-        "Gemini Models": "Gemini",
-        "Claude and GPT models": "Claude／GPT",
-    }
-    quotas = {}
-    for line in report.splitlines():
+_AGY_QUOTA_GROUPS = {
+    "Gemini Models": ("gemini", "Gemini"),
+    "Claude and GPT models": ("claude_gpt", "Claude／GPT"),
+}
+_AGY_QUOTA_WINDOWS = {
+    "Five Hour Limit Remaining": ("five_hour", "5 小時剩餘"),
+    "Weekly Limit Remaining": ("weekly", "本週剩餘"),
+}
+
+
+def parse_agy_usage_quotas(report: str) -> dict[str, dict[str, dict]]:
+    """Parse validated 5-hour and weekly quota entries from `agy -p /usage`.
+
+    Returns `{group_key: {window_key: {"remaining": int, "reset_epoch": int | None}}}`.
+    Empty reset column is valid (CLI leaves reset blank at 100% unused quota);
+    non-empty malformed timestamps and malformed percents are rejected.
+    """
+    quotas: dict[str, dict[str, dict]] = {}
+    for line in (report or "").splitlines():
         fields = line.split("\t")
-        if (len(fields) != 4 or fields[0] not in quota_labels
-                or fields[1] != "Weekly Limit Remaining"):
+        if len(fields) != 4:
             continue
-        percent, reset = fields[2:]
-        if not re.fullmatch(r"(?:100|[1-9]?\d)%", percent):
+        group_info = _AGY_QUOTA_GROUPS.get(fields[0])
+        window_info = _AGY_QUOTA_WINDOWS.get(fields[1])
+        if group_info is None or window_info is None:
             continue
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", reset):
+        percent_raw, reset_raw = fields[2].strip(), fields[3].strip()
+        if not re.fullmatch(r"(?:100|[1-9]?\d)%", percent_raw):
             continue
-        try:
-            reset_epoch = int(datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp())
-        except ValueError:
+        reset_epoch: int | None
+        if reset_raw == "":
+            reset_epoch = None
+        else:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", reset_raw):
+                continue
+            try:
+                reset_epoch = int(
+                    datetime.fromisoformat(reset_raw.replace("Z", "+00:00")).timestamp()
+                )
+            except ValueError:
+                continue
+        group_key = group_info[0]
+        window_key = window_info[0]
+        quotas.setdefault(group_key, {})[window_key] = {
+            "remaining": int(percent_raw[:-1]),
+            "reset_epoch": reset_epoch,
+        }
+    return quotas
+
+
+_AGY_WINDOW_LABELS = dict(_AGY_QUOTA_WINDOWS.values())
+
+
+def _format_agy_window(window_key: str, entry: dict, *, compact: bool) -> str:
+    label = _AGY_WINDOW_LABELS[window_key]
+    pct = f"{entry['remaining']}%"
+    reset_epoch = entry.get("reset_epoch")
+    if reset_epoch is None:
+        return f"{label} {pct}"
+    if compact:
+        style = "R" if window_key == "five_hour" else "F"
+        return f"{label} {pct}（重設 <t:{reset_epoch}:{style}>）"
+    return f"{label} {pct}；重設時間 <t:{reset_epoch}:F>"
+
+
+def parse_agy_usage_report(report: str) -> str:
+    """Render only validated 5-hour and weekly quota fields from `agy -p /usage`."""
+    parsed = parse_agy_usage_quotas(report)
+    lines: list[str] = []
+    for group_key, group_label in _AGY_QUOTA_GROUPS.values():
+        windows = parsed.get(group_key)
+        if not windows:
             continue
-        quotas[fields[0]] = f"本週剩餘 {percent}；重設時間 <t:{reset_epoch}:F>"
-    return ("\n".join(f"{quota_labels[group]}：{quotas[group]}"
-                      for group in quota_labels if group in quotas)
-            or "查詢未提供此後端額度。")
+        ordered = [key for key in ("five_hour", "weekly") if key in windows]
+        compact = len(ordered) > 1
+        parts = [_format_agy_window(key, windows[key], compact=compact)
+                 for key in ordered]
+        lines.append(f"{group_label}：{'；'.join(parts)}")
+    return "\n".join(lines) or "查詢未提供此後端額度。"
 
 # Gemini API Standard text rates per million tokens, used only as an
 # API-equivalent estimate. Antigravity subscription charges/credits are not

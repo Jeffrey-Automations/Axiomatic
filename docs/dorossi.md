@@ -99,7 +99,7 @@ Dorossi 本身不帶任何後端，整組功能是選用的：沒有可用的後
 
 | 指令 | 做什麼 |
 |---|---|
-| `/dorossi tokens` | 本機記錄的用量（今日／近 7 日／累計的 token 與估算金額）與後端帳號額度 |
+| `/dorossi tokens` | 本機記錄的用量（今日／近 7 日／累計的 token 與估算金額，含近 7 日各模型消耗與各後端比較）、後端帳號的 5 小時與每週剩餘額度，以及依剩餘額度推薦的後端 |
 | `/dorossi status` / `health` | 狀態與健康檢查 |
 | `/dorossi logs [n]` / `errors` | 最近的紀錄與錯誤 |
 | `/dorossi compact [session]` | 手動壓縮一個工作階段的脈絡（脈絡過大時也會自動壓縮，門檻是 `dorossi_compact_context_tokens`） |

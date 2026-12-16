@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "axiomatic"))
 from _dorossi_gemini import (  # noqa: E402
     GeminiStreamState, gemini_argv, gemini_round_info, _api_equivalent_rates,
-    parse_agy_usage_report, stdin_message,
+    parse_agy_usage_quotas, parse_agy_usage_report, stdin_message,
 )
 from dorossi_backend import (  # noqa: E402
     dorossi_resolve_model, dorossi_session_backend, _dorossi_loop_resume_plan,
@@ -88,6 +88,38 @@ def test_agy_quota_report_accepts_only_validated_model_rows():
     assert parse_agy_usage_report(report.replace("2026-10-04T08:49:21Z", "2026-99-04T08:49:21Z")) == \
         "Claude／GPT：本週剩餘 100%；重設時間 <t:1791133487:F>"
     assert parse_agy_usage_report("invalid") == "查詢未提供此後端額度。"
+
+
+def test_agy_quota_report_renders_five_hour_and_weekly_including_blank_reset():
+    """真實 `agy -p /usage` 會同時回報 5 小時與每週額度，100% 時重設欄為空字串。"""
+    report = (
+        "Gemini Models\tWeekly Limit Remaining\t67%\t2026-12-21T13:16:58Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t41%\t2026-12-16T17:18:45Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n"
+    )
+    quotas = parse_agy_usage_quotas(report)
+    assert quotas["gemini"]["five_hour"]["remaining"] == 41
+    assert quotas["gemini"]["weekly"]["remaining"] == 67
+    assert quotas["claude_gpt"]["five_hour"] == {"remaining": 100, "reset_epoch": None}
+    assert quotas["claude_gpt"]["weekly"] == {"remaining": 100, "reset_epoch": None}
+
+    rendered = parse_agy_usage_report(report)
+    assert "Gemini：5 小時剩餘 41%（重設 <t:" in rendered
+    assert "；本週剩餘 67%（重設 <t:" in rendered
+    assert "Claude／GPT：5 小時剩餘 100%；本週剩餘 100%" in rendered
+
+
+def test_agy_quota_parser_rejects_bad_non_empty_reset_and_bad_percent():
+    report = (
+        "Gemini Models\tFive Hour Limit Remaining\t41%\tnot-a-timestamp\n"
+        "Gemini Models\tWeekly Limit Remaining\t105%\t\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t80%\t\n"
+    )
+    quotas = parse_agy_usage_quotas(report)
+    assert "gemini" not in quotas
+    assert quotas == {"claude_gpt": {"five_hour": {"remaining": 80, "reset_epoch": None}}}
+    assert parse_agy_usage_report(report) == "Claude／GPT：5 小時剩餘 80%"
 
 
 # ---- the process runner (`via_gemini`) ---------------------------------------

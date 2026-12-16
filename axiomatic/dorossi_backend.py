@@ -4203,6 +4203,30 @@ def _dorossi_cc_round_info(result_ev: dict, *, stderr_tail: str = "",
                   f"keys={sorted(result_ev)}{tail}", file=sys.stderr)
     info = {"cost_usd": cost, "in": fresh, "cr": cread,
             "cc": ccreate, "out": out}
+    if isinstance(result_ev, dict):
+        # The model this round ran on, for the per-model ledger: the `modelUsage`
+        # entry with the most tokens (a round can touch a helper model too).
+        model_usage = result_ev.get("modelUsage")
+        if isinstance(model_usage, dict) and model_usage:
+            best_model = ""
+            best_tokens = -1
+            for name, entry in model_usage.items():
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                if isinstance(entry, dict):
+                    total = sum(
+                        _dorossi_count(entry.get(k)) or 0
+                        for k in ("inputTokens", "cacheReadInputTokens",
+                                  "cacheCreationInputTokens", "outputTokens")
+                    )
+                else:
+                    total = 0
+                if total > best_tokens:
+                    best_tokens = total
+                    best_model = name.strip()
+            if best_model:
+                info["backend"] = "claude_code"
+                info["model"] = best_model[:64]
     if ctx is not None:
         # The last API call's context size (see `_dorossi_last_call_context`). Put in
         # only when readable; absent = "fall back to the summed estimate", handled
@@ -4463,16 +4487,19 @@ def _dorossi_record_usage(info: dict) -> None:
                          if isinstance(info.get("cost_usd"), (int, float))
                          and not isinstance(info.get("cost_usd"), bool) else 0.0),
         }
+        # Every row names its backend and model when known, for the per-model and
+        # per-backend sections of `/dorossi tokens`. Old rows without them still
+        # count (`_dorossi_infer_record_backend`).
         backend = info.get("backend")
-        if backend == "gemini":
+        if backend in ("gemini", "claude_code", "codex"):
             rec["backend"] = backend
-            if info.get("cost_estimated"):
-                rec["cost_estimated"] = True
-            if info.get("cost_unknown"):
-                rec["cost_unknown"] = True
-            model = info.get("model")
-            if isinstance(model, str) and model.startswith("gemini-"):
-                rec["model"] = model[:64]
+        if info.get("cost_estimated"):
+            rec["cost_estimated"] = True
+        if info.get("cost_unknown"):
+            rec["cost_unknown"] = True
+        model = info.get("model")
+        if isinstance(model, str) and model.strip():
+            rec["model"] = model.strip()[:64]
         kind = info.get("kind")
         if isinstance(kind, str) and kind:
             # The marker for a maintenance round (a CLI slash command). Written only
@@ -4545,6 +4572,88 @@ def _dorossi_round_info_and_record(result_ev: dict, *,
                                      cli_version=cli_version, baseline=baseline)
     _dorossi_record_usage(info)
     return info
+
+
+# The cumulative baseline of each codex thread, keyed by thread id: what the last
+# successful round reported. **In memory only.** After a restart the first resumed
+# round of a thread has no baseline and is recorded with zero tokens (`acct:
+# "base"`) -- it under-counts one round, it never inflates. Bounded, so a
+# long-running process does not grow it without limit.
+_CODEX_USAGE_MARKS: dict[str, dict] = {}
+_CODEX_USAGE_MARKS_MAX = 256
+
+
+def _dorossi_codex_round_usage(usage, *, thread_id, resumed_id, baseline,
+                               model=None) -> tuple[dict | None, dict | None]:
+    """One codex round's `turn.completed.usage` -> `(ledger info, next round's
+    cumulative baseline)`. Pure function, never raises.
+
+    **That usage is the whole thread's running total, not this round's** (measured
+    on codex-cli 0.177.4: three `exec resume` rounds on one thread reported output
+    5 -> 10 -> 15 and input 17142 -> 34538 -> 52188). Recording it as is would count
+    the whole conversation again every round, so it becomes a difference by the same
+    rules as `_dorossi_cc_account_round`:
+
+    * a new thread (no `resumed_id`) -> the reported values are this round (`call`);
+    * a baseline for the same thread and no counter went backwards -> the
+      difference (`delta`);
+    * a counter went backwards -> it restarted, use the reported values (`reset`);
+    * resumed but no usable baseline -> this round's share is unknown, record 0
+      tokens (`base`): under-count rather than inflate.
+
+    `input_tokens` includes cache reads, so fresh input is `input - cached`. codex
+    reports no cost, so the row is always `cost_unknown`. `(None, None)` when
+    `usage` is not a dict or every reported value is 0."""
+    if not isinstance(usage, dict) or not usage:
+        return None, None
+    raw_in = _dorossi_count(usage.get("input_tokens")) or 0
+    raw_cr = _dorossi_count(usage.get("cached_input_tokens")) or 0
+    raw_out = _dorossi_count(usage.get("output_tokens")) or 0
+    if not (raw_in or raw_cr or raw_out):
+        return None, None
+    current = {"in": max(0, raw_in - raw_cr), "cr": raw_cr, "cc": 0, "out": raw_out}
+    if not resumed_id:
+        numbers, acct = dict(current), "call"
+    else:
+        base = _dorossi_usage_mark_of(baseline)
+        if base is None or base["sid"] != resumed_id:
+            numbers, acct = {key: 0 for key in _ACCOUNT_TOKEN_KEYS}, "base"
+        else:
+            diff = {key: current[key] - base[key] for key in _ACCOUNT_TOKEN_KEYS}
+            if any(value < 0 for value in diff.values()):
+                numbers, acct = dict(current), "reset"
+            else:
+                numbers, acct = diff, "delta"
+    info = dict(numbers, cost_usd=0.0, cost_unknown=True, backend="codex", acct=acct)
+    if isinstance(model, str) and model.strip():
+        info["model"] = model.strip()
+    mark = None
+    if isinstance(thread_id, str) and thread_id:
+        mark = dict(current, sid=thread_id, mode="cumulative", cost=0.0, tok="usage")
+    return info, mark
+
+
+def _dorossi_record_codex_round(usage, *, thread_id, resumed_id, model=None) -> None:
+    """Record one codex round's usage as a per-round difference and keep the
+    thread's cumulative baseline for the next round. Never raises.
+
+    Called on successful rounds only: a failed round's usage is picked up by the
+    next successful round's difference."""
+    try:
+        baseline = (_CODEX_USAGE_MARKS.get(resumed_id)
+                    if isinstance(resumed_id, str) and resumed_id else None)
+        info, mark = _dorossi_codex_round_usage(
+            usage, thread_id=thread_id, resumed_id=resumed_id,
+            baseline=baseline, model=model)
+        if info is not None:
+            _dorossi_record_usage(info)
+        if mark is not None:
+            _CODEX_USAGE_MARKS.pop(mark["sid"], None)
+            _CODEX_USAGE_MARKS[mark["sid"]] = mark
+            while len(_CODEX_USAGE_MARKS) > _CODEX_USAGE_MARKS_MAX:
+                _CODEX_USAGE_MARKS.pop(next(iter(_CODEX_USAGE_MARKS)))
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"[dorossi] codex usage record failed: {exc!r}", file=sys.stderr)
 
 
 def _dorossi_read_usage(limit: int) -> list[dict]:
@@ -4645,6 +4754,436 @@ def dorossi_local_usage_totals(now: float, path=DOROSSI_USAGE_FILE) -> dict:
     except Exception as exc:  # pylint: disable=broad-except
         print(f"[dorossi] local usage totals failed: {exc!r}", file=sys.stderr)
     return {"today": today, "last7d": last7d, "lifetime": lifetime}
+
+
+def _dorossi_usage_window_start(now: float, window: str) -> float | None:
+    """Return inclusive epoch lower bound for `'today'`, `'last7d'`, or `'lifetime'`."""
+    if window == "lifetime":
+        return None
+    if window == "today":
+        try:
+            lt = time.localtime(now)
+            return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                                0, 0, 0, 0, 0, -1))
+        except (ValueError, OverflowError, OSError):
+            return now
+    return now - 7 * 86400
+
+
+def _dorossi_infer_record_backend(rec: dict) -> str:
+    backend = rec.get("backend")
+    if isinstance(backend, str) and backend.strip():
+        return backend.strip()[:32]
+    model = rec.get("model")
+    if isinstance(model, str):
+        low = model.strip().lower()
+        if low.startswith("gemini-"):
+            return "gemini"
+        if low.startswith("gpt-") or "codex" in low:
+            return "codex"
+        if low.startswith("claude-"):
+            return "claude_code"
+    return "claude_code"
+
+
+def dorossi_local_usage_by_model(now: float, path=None, *,
+                                 window: str = "last7d") -> list[dict]:
+    """Sum the local Dorossi ledger per model (rounds, tokens, estimated USD,
+    failures).
+
+    `window` is `"today"`, `"last7d"` (default) or `"lifetime"`. Never raises; bad
+    rows and invalid `ts` are skipped by the same rules as
+    `dorossi_local_usage_totals`. Old rows without the `backend` / `model` fields
+    still count (the backend is inferred from the model name, and is claude_code
+    when there is neither).
+
+    With `path` omitted, `DOROSSI_USAGE_FILE` is read **at call time** (not as a
+    default argument: a default binds at `def` time, so a test that redirects the
+    constant afterwards would silently read the real ledger).
+    """
+    if path is None:
+        path = DOROSSI_USAGE_FILE
+    def _num(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return value
+
+    lower = _dorossi_usage_window_start(now, window)
+    buckets: dict[tuple[str, str], dict] = {}
+    try:
+        p = path if isinstance(path, Path) else Path(path)
+        if not p.exists():
+            return []
+        with open(p, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = _json.loads(raw)
+                except Exception:  # pylint: disable=broad-except
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ts = _num(rec.get("ts"))
+                if ts is None or (lower is not None and ts < lower):
+                    continue
+                backend = _dorossi_infer_record_backend(rec)
+                raw_model = rec.get("model")
+                model = (raw_model.strip()[:64]
+                         if isinstance(raw_model, str) and raw_model.strip()
+                         else f"{backend}:default")
+                key = (backend, model)
+                slot = buckets.get(key)
+                if slot is None:
+                    slot = {
+                        "backend": backend,
+                        "model": model,
+                        "rounds": 0,
+                        "tokens": 0,
+                        "in": 0,
+                        "cr": 0,
+                        "cc": 0,
+                        "out": 0,
+                        "usd": 0.0,
+                        "unpriced": 0,
+                        "fails": 0,
+                        "maintenance": 0,
+                    }
+                    buckets[key] = slot
+                slot["rounds"] += 1
+                for tok_key in _ACCOUNT_TOKEN_KEYS:
+                    val = _dorossi_count(rec.get(tok_key)) or 0
+                    slot[tok_key] += val
+                    slot["tokens"] += val
+                slot["usd"] += float(_num(rec.get("cost_usd")) or 0.0)
+                slot["unpriced"] += int(bool(rec.get("cost_unknown")))
+                slot["fails"] += int(bool(rec.get("fail")))
+                slot["maintenance"] += int(bool(rec.get("k")))
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"[dorossi] usage by model failed: {exc!r}", file=sys.stderr)
+        return []
+    return sorted(
+        buckets.values(),
+        key=lambda item: (item["tokens"], item["rounds"], item["model"]),
+        reverse=True,
+    )
+
+
+def dorossi_compare_backends(now: float, path=None, *,
+                             window: str = "last7d",
+                             rows: list[dict] | None = None) -> list[dict]:
+    """Per-backend reliability and efficiency over a window (success rate, average
+    tokens per round, cache hit rate).
+
+    `rows` is an already computed `dorossi_local_usage_by_model` result; given, the
+    ledger is not read again (`/dorossi tokens` needs both sections in one reply).
+
+    **The success rate only sees rows in the ledger**: a failed round is recorded
+    only when it reported usage, and some backends record successful rounds only,
+    so success rates cannot be compared across backends -- the display must not
+    pretend they can."""
+    per_model = (rows if isinstance(rows, list)
+                 else dorossi_local_usage_by_model(now, path=path, window=window))
+    grouped: dict[str, dict] = {}
+    for item in per_model:
+        backend = item["backend"]
+        slot = grouped.get(backend)
+        if slot is None:
+            slot = {
+                "backend": backend,
+                "rounds": 0,
+                "fails": 0,
+                "maintenance": 0,
+                "tokens": 0,
+                "in": 0,
+                "cr": 0,
+                "cc": 0,
+                "out": 0,
+                "usd": 0.0,
+                "unpriced": 0,
+                "models": [],
+            }
+            grouped[backend] = slot
+        for key in ("rounds", "fails", "maintenance", "tokens",
+                    "in", "cr", "cc", "out", "unpriced"):
+            slot[key] += item[key]
+        slot["usd"] += item["usd"]
+        slot["models"].append(item["model"])
+
+    summary: list[dict] = []
+    for slot in grouped.values():
+        rounds = slot["rounds"]
+        success_rate = ((rounds - slot["fails"]) / rounds) if rounds else 0.0
+        prompt_tokens = slot["in"] + slot["cr"] + slot["cc"]
+        cache_hit_rate = (slot["cr"] / prompt_tokens) if prompt_tokens else 0.0
+        summary.append({
+            "backend": slot["backend"],
+            "rounds": rounds,
+            "fails": slot["fails"],
+            "success_rate": round(success_rate, 4),
+            "avg_tokens": round(slot["tokens"] / rounds, 1) if rounds else 0.0,
+            "avg_output": round(slot["out"] / rounds, 1) if rounds else 0.0,
+            "cache_hit_rate": round(cache_hit_rate, 4),
+            "maintenance_ratio": round(slot["maintenance"] / rounds, 4) if rounds else 0.0,
+            "usd": round(slot["usd"], 4),
+            "unpriced": slot["unpriced"],
+            "models": sorted(set(slot["models"])),
+        })
+    return sorted(summary, key=lambda row: (row["rounds"], row["backend"]), reverse=True)
+
+
+_CODEX_WINDOW_RE = re.compile(r"^(主要額度|次要額度)：已用\s*(\d+)%")
+_AGY_GROUP_LINE_RE = re.compile(r"^(Gemini|Claude／GPT)：(.+)$")
+_AGY_FIVE_HOUR_RE = re.compile(r"5 小時剩餘\s*(\d+)%")
+_AGY_WEEKLY_RE = re.compile(r"本週剩餘\s*(\d+)%")
+
+
+def extract_codex_quota_from_report(report: str) -> dict[str, int]:
+    """Remaining primary / secondary percentages out of the
+    `_format_codex_account_usage` text."""
+    out: dict[str, int] = {}
+    for line in (report or "").splitlines():
+        match = _CODEX_WINDOW_RE.match(line.strip())
+        if not match:
+            continue
+        used = int(match.group(2))
+        if not 0 <= used <= 100:
+            continue
+        key = "five_hour" if match.group(1) == "主要額度" else "weekly"
+        out[key] = 100 - used
+    return out
+
+
+def extract_agy_quota_from_report(report: str) -> dict[str, dict[str, dict]]:
+    """Per-group 5-hour and weekly remaining percentages, recovered from the
+    `parse_agy_usage_report` text."""
+    out: dict[str, dict[str, dict]] = {}
+    for line in (report or "").splitlines():
+        match = _AGY_GROUP_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        group_key = "gemini" if match.group(1) == "Gemini" else "claude_gpt"
+        body = match.group(2)
+        windows: dict[str, dict] = {}
+        m5 = _AGY_FIVE_HOUR_RE.search(body)
+        if m5:
+            val = int(m5.group(1))
+            if 0 <= val <= 100:
+                windows["five_hour"] = {"remaining": val, "reset_epoch": None}
+        mw = _AGY_WEEKLY_RE.search(body)
+        if mw:
+            val = int(mw.group(1))
+            if 0 <= val <= 100:
+                windows["weekly"] = {"remaining": val, "reset_epoch": None}
+        if windows:
+            out[group_key] = windows
+    return out
+
+
+def _quota_tier_status(bottleneck: int | None) -> str:
+    if bottleneck is None:
+        return "未知"
+    if bottleneck >= 50:
+        return "充足"
+    if bottleneck >= 20:
+        return "注意"
+    return "緊繃"
+
+
+def dorossi_recommend_model(*, codex_limits: dict | None = None,
+                            agy_quotas: dict | None = None,
+                            codex_report: str = "",
+                            agy_report: str = "",
+                            claude_local: dict | None = None) -> dict:
+    """Rank backends by their 5-hour and weekly remaining quota (pure, no I/O).
+
+    Returns `recommended_pool`, `candidates`, `reason_owner` and `reason_generic`.
+    Ranking uses the bottleneck `min(5h, weekly)`, so a backend with plenty of
+    weekly quota but an almost spent 5-hour window is not recommended.
+    """
+    codex_rem: dict[str, int] = {}
+    if isinstance(codex_limits, dict):
+        all_limits = codex_limits.get("rateLimitsByLimitId") or {}
+        snap = all_limits.get("codex") if isinstance(all_limits, dict) else None
+        snap = snap or codex_limits.get("rateLimits") or codex_limits
+        if isinstance(snap, dict):
+            for src_key, dst_key in (("primary", "five_hour"), ("secondary", "weekly")):
+                win = snap.get(src_key)
+                if (isinstance(win, dict)
+                        and isinstance(win.get("usedPercent"), int)
+                        and not isinstance(win.get("usedPercent"), bool)
+                        and 0 <= win["usedPercent"] <= 100):
+                    codex_rem[dst_key] = 100 - win["usedPercent"]
+    if not codex_rem and codex_report:
+        codex_rem = extract_codex_quota_from_report(codex_report)
+
+    agy_parsed = (agy_quotas if isinstance(agy_quotas, dict) and agy_quotas
+                  else extract_agy_quota_from_report(agy_report))
+
+    def _make_candidate(pool: str, label_owner: str, label_generic: str,
+                        short_rem: int | None, weekly_rem: int | None) -> dict:
+        known = [v for v in (short_rem, weekly_rem) if v is not None]
+        bottleneck = min(known) if known else None
+        return {
+            "pool": pool,
+            "label_owner": label_owner,
+            "label_generic": label_generic,
+            "five_hour_remaining": short_rem,
+            "weekly_remaining": weekly_rem,
+            "bottleneck": bottleneck,
+            "status": _quota_tier_status(bottleneck),
+        }
+
+    candidates: list[dict] = []
+    if codex_rem:
+        candidates.append(_make_candidate(
+            "codex", "Codex", "後端 A",
+            codex_rem.get("five_hour"), codex_rem.get("weekly"),
+        ))
+    gem_win = agy_parsed.get("gemini") if isinstance(agy_parsed, dict) else None
+    if isinstance(gem_win, dict) and gem_win:
+        candidates.append(_make_candidate(
+            "agy_gemini", "Antigravity（Gemini／Neon）", "後端 B",
+            (gem_win.get("five_hour") or {}).get("remaining"),
+            (gem_win.get("weekly") or {}).get("remaining"),
+        ))
+    cg_win = agy_parsed.get("claude_gpt") if isinstance(agy_parsed, dict) else None
+    if isinstance(cg_win, dict) and cg_win:
+        candidates.append(_make_candidate(
+            "agy_claude_gpt", "Antigravity（Claude／GPT）", "後端 C",
+            (cg_win.get("five_hour") or {}).get("remaining"),
+            (cg_win.get("weekly") or {}).get("remaining"),
+        ))
+
+    ranked = sorted(
+        candidates,
+        key=lambda c: (
+            c["bottleneck"] if c["bottleneck"] is not None else -1,
+            c["weekly_remaining"] if c["weekly_remaining"] is not None else -1,
+            c["five_hour_remaining"] if c["five_hour_remaining"] is not None else -1,
+        ),
+        reverse=True,
+    )
+
+    if not ranked:
+        note = "目前無可比較的剩餘額度數值。"
+        if isinstance(claude_local, dict) and claude_local.get("available"):
+            today_usd = float((claude_local.get("today") or {}).get("usd") or 0.0)
+            return {
+                "recommended_pool": None,
+                "candidates": [],
+                "reason_owner": f"{note}（本機 Claude 今日估算 ≒ US${today_usd:,.2f}，無即時剩餘額度可比）",
+                "reason_generic": f"{note}（本機今日估算 ≒ US${today_usd:,.2f}，無即時剩餘額度可比）",
+            }
+        return {
+            "recommended_pool": None,
+            "candidates": [],
+            "reason_owner": note,
+            "reason_generic": note,
+        }
+
+    top = ranked[0]
+    low_warnings_owner = [
+        f"{c['label_owner']}（最低 {c['bottleneck']}%）"
+        for c in ranked if c["bottleneck"] is not None and c["bottleneck"] < 20
+    ]
+    low_warnings_generic = [
+        f"{c['label_generic']}（最低 {c['bottleneck']}%）"
+        for c in ranked if c["bottleneck"] is not None and c["bottleneck"] < 20
+    ]
+
+    def _window_desc(c: dict) -> str:
+        parts = []
+        if c["five_hour_remaining"] is not None:
+            parts.append(f"5 小時 {c['five_hour_remaining']}%")
+        if c["weekly_remaining"] is not None:
+            parts.append(f"本週 {c['weekly_remaining']}%")
+        return "／".join(parts)
+
+    desc = _window_desc(top)
+    if top["bottleneck"] is not None and top["bottleneck"] < 20:
+        reason_owner = (
+            f"各後端額度皆偏緊；相對充裕者為 **{top['label_owner']}**（{desc}），建議放慢重度任務或改用輕量模型。"
+        )
+        reason_generic = (
+            f"各後端額度皆偏緊；相對充裕者為 **{top['label_generic']}**（{desc}），建議放慢重度任務或改用輕量模型。"
+        )
+    else:
+        warn_owner = (f"；避免使用偏緊的 {'、'.join(low_warnings_owner)}"
+                      if low_warnings_owner else "")
+        warn_generic = (f"；避免使用偏緊的 {'、'.join(low_warnings_generic)}"
+                        if low_warnings_generic else "")
+        reason_owner = f"優先推薦 **{top['label_owner']}**（{desc}，狀態：{top['status']}）{warn_owner}。"
+        reason_generic = f"優先推薦 **{top['label_generic']}**（{desc}，狀態：{top['status']}）{warn_generic}。"
+
+    return {
+        "recommended_pool": top["pool"],
+        "candidates": ranked,
+        "reason_owner": reason_owner,
+        "reason_generic": reason_generic,
+    }
+
+
+_QUALITY_DIMENSIONS = ("accuracy", "completeness", "actionability",
+                       "risk_catching", "conciseness")
+
+
+def dorossi_score_answer_comparison(entries: list[dict]) -> dict:
+    """Aggregate answer-quality scores across models (pure function).
+
+    Each entry is `{"model": str, "task": str, "scores": {dim: 1..5}}`. Returns each
+    model's average per dimension, the overall average and the ranking; scores of
+    the wrong type or out of range are ignored.
+    """
+    per_model: dict[str, dict] = {}
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("model")
+        scores = entry.get("scores")
+        if not isinstance(model, str) or not model.strip() or not isinstance(scores, dict):
+            continue
+        name = model.strip()
+        bucket = per_model.setdefault(
+            name, {"model": name, "samples": 0,
+                   "dim_sums": {d: 0.0 for d in _QUALITY_DIMENSIONS},
+                   "dim_counts": {d: 0 for d in _QUALITY_DIMENSIONS}},
+        )
+        valid_any = False
+        for dim in _QUALITY_DIMENSIONS:
+            val = scores.get(dim)
+            if (isinstance(val, (int, float)) and not isinstance(val, bool)
+                    and math.isfinite(val) and 0.0 <= float(val) <= 5.0):
+                bucket["dim_sums"][dim] += float(val)
+                bucket["dim_counts"][dim] += 1
+                valid_any = True
+        if valid_any:
+            bucket["samples"] += 1
+
+    ranking: list[dict] = []
+    for bucket in per_model.values():
+        if bucket["samples"] == 0:
+            continue
+        avgs = {
+            dim: round(bucket["dim_sums"][dim] / bucket["dim_counts"][dim], 2)
+            for dim in _QUALITY_DIMENSIONS if bucket["dim_counts"][dim] > 0
+        }
+        overall = round(sum(avgs.values()) / len(avgs), 2) if avgs else 0.0
+        ranking.append({
+            "model": bucket["model"],
+            "samples": bucket["samples"],
+            "dimensions": avgs,
+            "overall": overall,
+        })
+    ranking.sort(key=lambda r: (r["overall"], r["samples"], r["model"]), reverse=True)
+    return {
+        "dimensions": list(_QUALITY_DIMENSIONS),
+        "ranking": ranking,
+        "winner": ranking[0]["model"] if ranking else None,
+    }
 
 
 def _dorossi_context_tokens(info: dict) -> int:
@@ -6063,6 +6602,8 @@ async def _dorossi_via_codex(
         await asyncio.gather(input_task, return_exceptions=True)
         err_text = await _dorossi_drain_stderr(stderr_task)
     _codex_stream_verdict(state, rc, err_text, session_id)
+    _dorossi_record_codex_round(state.usage, thread_id=state.thread_id,
+                                resumed_id=session_id, model=model)
     return state.answer, state.thread_id, {
         "usage": state.usage,
         "images": _collect_codex_images(state.thread_id, invocation_started_ns),

@@ -571,7 +571,8 @@ id 都是佔位值。
 
 `/dorossi ai` 可選 `claude`、`codex` 或 `gemini`。Gemini 使用已登入的
 Antigravity CLI（`agy`），需要 `dorossi_cc_tools=full`；`off` 模式無法保證工具隔離。
-`/dorossi tokens` 會顯示回報的額度與本機 token 用量。自走任務撞到方案用量上限時會
+`/dorossi tokens` 會顯示本機 token 用量（含近 7 日各模型消耗與各後端比較）、各後端帳號
+5 小時與每週的剩餘額度，以及依剩餘額度推薦的後端。自走任務撞到方案用量上限時會
 存下中斷的回合、釋放名額，到預定時間自動續跑。bot 重啟後若平台能找回原訊息也會
 自動接續；找不回時請用 `/dorossi session continue`。`/dorossi yield` 可將已存檔的
 任務改為等待手動接續。

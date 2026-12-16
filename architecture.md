@@ -148,7 +148,7 @@
    bot 送出下一筆。
 3. **Dorossi 對話（`/dorossi ask`；沒有斜線選單的平台是一段不是指令的文字）**：解析開頭的微調 token → 決定工作
    階段 slot → 取 per-session 鎖 → `dorossi_backend.py` 串流叫用後端並套兩段式看門狗 →
-   即時更新單一訊息 → 記錄用量、存 `dorossi_session.json`。`/dorossi abort` 中止進行中的單輪回合或自走
+   即時更新單一訊息 → 記錄用量（帳本每列帶後端與模型，`/dorossi tokens` 由它算近 7 日各模型消耗與各後端比較；codex 回報的是整個 thread 的累計，由 `_dorossi_codex_round_usage` 換成每輪差值，累計基準只存在記憶體裡，重啟後第一個 resume 輪記 0 而不重算整段）、存 `dorossi_session.json`。`/dorossi abort` 中止進行中的單輪回合或自走
    迴圈：設旗標，當場砍掉後端行程與它已經起的子孫行程（`dorossi_backend._dorossi_kill_backend_tree`，是 `_process_control.kill_child_process_tree` 的別名）。後端逾時、取消、查詢收尾與主機指令逾時也共用這支；每條父子邊比出生時間，先列再砍根與子孫，避免 PID 重用誤殺。看門狗指定 `raise_backend_error=True`，根 kill 失敗時仍先清子孫再拋出錯誤。
 3a. **公開聊天（非擁有者標記＋文字、擁有者的 `/chat`）**：只在原生平台的標記路徑（`question_entry=False`）
    對非擁有者生效，控制字也當聊天文字；擁有者的 `/chat` 由 `_OWNER_ONLY_SLASH` 在派發前限制、

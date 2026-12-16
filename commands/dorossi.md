@@ -59,7 +59,7 @@
 合法值 `<claude|codex|gemini>`；提問、續談與自走任務都使用選定後端，模型選單會隨後端切換。
 選 `gemini` 時：這個後端無法保證純聊天的工具隔離，所以 `dorossi_cc_tools` 要設成 `full` 才能用；
 `/dorossi effort` 只有 low、medium、high，xhigh 與 max 會當成 high。
-`/dorossi tokens` 會把它的用量記進本機帳本並查詢它的每週剩餘額度；實際費用無從得知，金額依公開費率估算並另外標示。
+`/dorossi tokens` 會把它的用量記進本機帳本並查詢它的 5 小時與每週剩餘額度；實際費用無從得知，金額依公開費率估算並另外標示。
 
 ### `/dorossi ask <prompt> [session]`
 
