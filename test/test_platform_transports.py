@@ -1890,3 +1890,40 @@ def test_question_hints_have_an_explicit_text_entry():
     assert cp.rewrite_command_hints("用法：`/dorossi ask <提問>`", hints) == "用法：`dorossi <提問>`"
     assert cp.rewrite_command_hints("`/dorossi ask model:x 問題`", hints) == "`dorossi model:x 問題`"
     assert cp.rewrite_command_hints("`/dorossi askmore`", hints) == "`/dorossi askmore`"
+
+
+class _ClosingSession:
+    """只記得「關了沒」的 HTTP 工作階段替身。"""
+
+    def __init__(self):
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
+def test_close_waits_for_pending_updates_before_closing_http(monkeypatch):
+    """收下的更新還在處理時就關掉 HTTP，offset 已經前進，那則訊息（連同步指令）就丟了。
+    所以 `close()` 先讓進行中的更新跑一輪、再取消並等它們收尾，最後才關工作階段。"""
+    session = _ClosingSession()
+    transport = tg.TelegramTransport("123456:SECRET-TOKEN-VALUE", context=_context(),
+                                     owner_ids=("777",), allowed_chat_ids=("-100",))
+    transport._session = session
+    closed = []
+
+    async def wait_for_work(_update):
+        try:
+            await asyncio.Future()
+        finally:
+            closed.append(session.closed)
+
+    async def run():
+        transport._start_update({})
+        await asyncio.sleep(0)
+        await transport.close()
+        assert not transport._inflight
+
+    monkeypatch.setattr(transport, "_handle_update", wait_for_work)
+    asyncio.run(run())
+    assert closed == [False]
+    assert session.closed

@@ -1226,7 +1226,7 @@ def _launcher_env(monkeypatch, *, rcs, network, wait_raises=None):
     env = types.SimpleNamespace(said=[], waits=0, sleeps=[], spawns=0,
                                 probes=0, now=[0.0])
 
-    def _stream_child(cmd, log, *, cwd, on_spawn=None, pump_name=None):
+    def _stream_child(cmd, log, *, cwd, on_spawn=None, pump_name=None, extra_env=None):
         env.spawns += 1
         if on_spawn is not None:
             on_spawn(types.SimpleNamespace(pid=5000 + env.spawns))

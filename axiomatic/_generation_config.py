@@ -25,6 +25,7 @@ GENERATION_STATE_FILE = PROJECT_ROOT / "webrunner_generation.json"
 # `test_generation_selection` 釘成同一個，刻意不互相 import：監督者匯入本模組的話，
 # 模組層的 `load_generation_profile()` 會在它還沒設好這個變數之前就先跑一次。
 PROFILE_OVERRIDE_ENV = "WEBRUNNER_GENERATION_PROFILE"
+MODELS_ENV = "WEBRUNNER_GENERATION_MODELS"
 
 
 def profile_override() -> str | None:
@@ -82,6 +83,13 @@ class GenerationProfile:
     todo: QueueFiles
     fallback: QueueFiles
 
+    def state_name(self, filename: str) -> str:
+        if self.name in {"v5", "legacy"}:
+            return filename
+        suffix = self.name if self.name == "v4_5" else hashlib.sha256(self.name.encode()).hexdigest()
+        path = Path(filename)
+        return f"{path.stem}_{suffix}{path.suffix}"
+
     def identity(self, model_candidates: list[str] | tuple[str, ...]) -> str:
         payload = asdict(self)
         payload["model_candidates"] = list(model_candidates)
@@ -90,6 +98,23 @@ class GenerationProfile:
                 payload["settings"].pop(key, None)
         return hashlib.sha256(json.dumps(payload, sort_keys=True,
                                          default=str).encode("utf-8")).hexdigest()
+
+    def resolve_models(self, batch_models, frozen: str | None = None) -> tuple[str, ...]:
+        """監督者只在啟動時選一次模型；子行程重生時沿用同一份快照。"""
+        if self.model_candidates is not None:
+            return self.model_candidates
+        if frozen is None:
+            return tuple(batch_models)
+        return _model_list(json.loads(frozen))
+
+    def launcher_args(self, models: tuple[str, ...]) -> list[str]:
+        return ["--profile", self.name, "--models-json", json.dumps(models)]
+
+
+def _model_list(value) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("generation config: model_candidates must be a nonempty list")
+    return tuple(_text(item, "model_candidates") for item in value)
 
 
 def _object(value: object, label: str, allowed: set[str]) -> dict:
@@ -159,14 +184,11 @@ def load_generation_profile(path: Path = GENERATION_CONFIG_FILE, *,
     """
     path = Path(path).resolve()
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         data = {}
-    else:
-        try:
-            data = json.loads(text)
-        except (ValueError, UnicodeError) as error:
-            raise ValueError("generation config: invalid JSON") from error
+    except ValueError as error:
+        raise ValueError("generation config: invalid JSON") from error
     return parse_generation_profile(data, path.parent, profile=profile)
 
 
@@ -197,9 +219,7 @@ def parse_generation_profile(data: object, root: Path, *,
                         {"model_candidates", "settings", "todo", "fallback"})
     candidates = entry.get("model_candidates")
     if candidates is not None:
-        if not isinstance(candidates, list) or not candidates:
-            raise ValueError("generation config: model_candidates must be a nonempty list")
-        candidates = tuple(_text(value, "model_candidates") for value in candidates)
+        candidates = _model_list(candidates)
     todo = _paths(entry.get("todo", {}), root, todo=True)
     fallback = _paths(entry.get("fallback", {}), root, todo=False)
     if set(asdict(todo).values()) & set(asdict(fallback).values()):
@@ -239,7 +259,11 @@ def publish_generation_identity(identity: str) -> None:
         temporary = Path(handle.name)
         handle.write(payload)
     try:
-        os.replace(temporary, GENERATION_STATE_FILE)
+        try:
+            from _shared_files import replace_retry
+        except ImportError:
+            from ._shared_files import replace_retry
+        replace_retry(temporary, GENERATION_STATE_FILE)
     finally:
         temporary.unlink(missing_ok=True)
 

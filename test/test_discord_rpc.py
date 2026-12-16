@@ -12,7 +12,6 @@ key 記進去重快取——接下來整個 refresh_sec 都不再重送，狀態
 """
 import ast as _ast
 import pathlib as _pathlib
-import builtins
 import io
 import json
 import os
@@ -74,7 +73,7 @@ def _client(monkeypatch_like) -> tuple:
     `monkeypatch_like` 是個接受 (module, name, value) 的 setter。"""
     transport = _FakeTransport()
     transport.queue(_READY)
-    monkeypatch_like(discord_rpc, "_open_transport", lambda: transport)
+    monkeypatch_like(discord_rpc, "_open_transports", lambda: (transport,))
     return discord_rpc.RichPresenceClient(), transport
 
 
@@ -155,14 +154,14 @@ except ImportError:  # pragma: no cover - standalone runner only
 
 
 def main():
-    original = discord_rpc._open_transport
+    original = discord_rpc._open_transports
     try:
         for name, fn in _TESTS:
             print(name)
             fn(setattr)
             print("  PASS\n")
     finally:
-        discord_rpc._open_transport = original
+        discord_rpc._open_transports = original
     # 自帶 runner 一定要能回答「檔案裡到底宣告了幾支」，否則少跑的時候會印出一句
     # 不帶條件的「ALL N …PASSED」，被讀成「全部都過了」。差額可以存在（吃 pytest
     # fixture／parametrize 的測試 standalone 叫不動），不可以不講。
@@ -212,6 +211,14 @@ def test_a_broken_config_falls_back(rpc_file, capsys, payload, stream):
     assert cfg["enabled"] is False
     if stream:
         assert stream in capsys.readouterr().err
+
+
+def test_rpc_accepts_bom_and_rejects_boolean_client_ids(rpc_file):
+    rpc_file.write_text('{"enabled":true, "client_id":true, "agy":false}', encoding="utf-8-sig")
+    cfg = rpc.load_rpc_config()
+    assert cfg["enabled"] is True
+    assert cfg["client_id"] == ""
+    assert cfg["agy"]["enabled"] is False
 
 
 def test_a_numeric_client_id_is_accepted_as_a_string(rpc_file):
@@ -440,6 +447,26 @@ def test_an_unknown_kind_yields_no_activity():
     assert rpc.build_activity({"kind": "dancing", "name": "X"}, cfg, 0) is None
 
 
+@pytest.mark.parametrize("kind, name", [("codex", "Codex"), ("agy", "Agy")])
+def test_ai_tools_have_independent_detection_and_display_settings(rpc_file, kind, name):
+    cfg = rpc.load_rpc_config()
+    assert cfg[kind] == {"enabled": True, "process_names": [f"{kind}.exe"]}
+    probe = {"kind": kind, "name": name}
+    act = rpc.build_activity(probe, cfg, 1700000000000)
+    assert act["name"] == name and act["type"] == 0
+    assert "timestamps" in act and "assets" not in act
+
+    override = {"enabled": False, "process_names": ["custom.exe"]}
+    rpc_file.write_text(json.dumps({
+        kind: override, "kinds": {kind: {"name": "Using {name}"}},
+    }), encoding="utf-8")
+    cfg = rpc.load_rpc_config()
+    assert cfg[kind] == override
+    assert cfg["claude"]["enabled"] is True
+    assert cfg["kinds"]["claude"]["name"] == "{name}"
+    assert rpc.build_activity(probe, cfg, 0)["name"] == f"Using {name}"
+
+
 def test_the_name_placeholder_is_filled_in():
     cfg = rpc.load_rpc_config()
     act = rpc.build_activity({"kind": "playing", "name": "Foo"}, cfg, 0)
@@ -634,13 +661,13 @@ class _ExplodingTransport:
 
 
 def _client_over(monkeypatch, *transports):
-    """把 `_open_transport` 換成「依序交出這幾個 transport」。
+    """把 `_open_transports` 換成「依序交出這幾個 transport」。
 
     用完之後再要就回 `None`（＝桌面程式沒開），所以「多連了一次」不會安靜地
     成功，而是變成一個看得見的 `not-connected`。"""
     pending = list(transports)
-    monkeypatch.setattr(rpc, "_open_transport",
-                        lambda: pending.pop(0) if pending else None)
+    monkeypatch.setattr(rpc, "_open_transports",
+                        lambda: (pending.pop(0),) if pending else ())
     return rpc.RichPresenceClient()
 
 
@@ -649,7 +676,7 @@ def _client_over(monkeypatch, *transports):
 def test_a_missing_desktop_app_is_reported_not_raised(monkeypatch):
     """桌面程式沒開是**常態**，不是例外。丟出去的話會從 `asyncio.to_thread`
     一路冒到 probe loop 的 broad except，每個 tick 一次。"""
-    monkeypatch.setattr(rpc, "_open_transport", lambda: None)
+    monkeypatch.setattr(rpc, "_open_transports", lambda: ())
     client = rpc.RichPresenceClient()
     assert client.apply(_ACTIVITY, "123", 60.0) == "not-connected"
 
@@ -657,7 +684,7 @@ def test_a_missing_desktop_app_is_reported_not_raised(monkeypatch):
 def test_a_failed_connect_leaves_no_phantom_connection(monkeypatch):
     """回 `not-connected` 卻把 `connected` 留成 True 的話，下一個 tick 就不會
     再試著連線——presence 從此再也回不來，而狀態指令顯示一切正常。"""
-    monkeypatch.setattr(rpc, "_open_transport", lambda: None)
+    monkeypatch.setattr(rpc, "_open_transports", lambda: ())
     client = rpc.RichPresenceClient()
     client.apply(_ACTIVITY, "123", 60.0)
     status = client.status()
@@ -673,7 +700,7 @@ def test_a_repeating_failure_is_logged_once_not_on_every_tick(
     注意這個去重比的是「上一次記到的錯誤字串」，不是「上一個 tick」。中間夾了
     一次成功、之後同一個錯誤再犯時就不會再印——那是一個已知的觀測缺口，記在
     已知落差（`_last_error` 在成功之後沒有被清掉）。"""
-    monkeypatch.setattr(rpc, "_open_transport", lambda: None)
+    monkeypatch.setattr(rpc, "_open_transports", lambda: ())
     client = rpc.RichPresenceClient()
     for _ in range(5):
         assert client.apply(_ACTIVITY, "123", 60.0) == "not-connected"
@@ -688,9 +715,9 @@ def test_the_desktop_app_coming_back_is_picked_up(monkeypatch):
 
     def _open():
         attempts.append(1)
-        return transport if len(attempts) > 1 else None
+        return (transport,) if len(attempts) > 1 else ()
 
-    monkeypatch.setattr(rpc, "_open_transport", _open)
+    monkeypatch.setattr(rpc, "_open_transports", _open)
     client = rpc.RichPresenceClient()
     assert client.apply(_ACTIVITY, "123", 60.0) == "not-connected"
     assert client.apply(_ACTIVITY, "123", 60.0) == "ok"
@@ -756,9 +783,9 @@ def test_a_reconnect_loop_does_not_leak_transports(monkeypatch):
         t = _ScriptedTransport(_READY, write_error=OSError("gone"),
                                write_error_after=1)
         made.append(t)
-        return t
+        return (t,)
 
-    monkeypatch.setattr(rpc, "_open_transport", _open)
+    monkeypatch.setattr(rpc, "_open_transports", _open)
     client = rpc.RichPresenceClient()
     for _ in range(5):
         assert client.apply(_ACTIVITY, "123", 60.0) == "send-failed"
@@ -829,6 +856,48 @@ def test_a_rejected_handshake_does_not_look_like_a_live_connection(monkeypatch):
     assert client.apply(_ACTIVITY, "bogus", 60.0) == "not-connected"
     assert client.status()["connected"] is False
     assert transport.closed is True
+
+
+def test_one_scan_tries_until_ready_and_closes_failed_candidates(monkeypatch):
+    broken = _ScriptedTransport(write_error=OSError("broken pipe"))
+    rejected = _ScriptedTransport(_CLOSE_INVALID_ID)
+    wrong = _ScriptedTransport(_REJECTED)
+    good = _ScriptedTransport(_READY, _ACCEPTED)
+
+    def candidates():
+        yield from (broken, rejected, wrong, good)
+        raise AssertionError("scanned after READY")
+
+    monkeypatch.setattr(rpc, "_open_transports", candidates)
+    client = rpc.RichPresenceClient()
+    assert client.apply(_ACTIVITY, "123") == "ok"
+    assert all(t.closed for t in (broken, rejected, wrong))
+    assert not good.closed
+    client.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipes")
+@pytest.mark.timeout(10)
+def test_windows_pipe_timeout_cancels_pending_read_and_write(monkeypatch):
+    import _winapi as win
+    import uuid
+
+    name = rf"\\.\pipe\presence-test-{uuid.uuid4()}"
+    server = win.CreateNamedPipe(name, win.PIPE_ACCESS_DUPLEX, win.PIPE_WAIT,
+                                 1, 512, 512, 0, win.NULL)
+    try:
+        with rpc._WindowsPipe(name) as pipe:
+            monkeypatch.setattr(rpc, "_IPC_TIMEOUT_SEC", 0.05)
+            assert pipe.write(b"hello") == 5
+            assert win.ReadFile(server, 5)[0] == b"hello"
+            with pytest.raises(TimeoutError):
+                pipe.read(1)
+            win.WriteFile(server, b"bye")
+            assert pipe.read(3) == b"bye"
+            with pytest.raises(TimeoutError):
+                pipe.write(b"x" * 1048576)
+    finally:
+        win.CloseHandle(server)
 
 
 def test_a_rejected_handshake_is_retried_not_latched(monkeypatch):
@@ -963,7 +1032,7 @@ def test_a_disabled_tick_never_opens_a_connection(monkeypatch):
     def _must_not_open():
         raise AssertionError("停用中不該去開 IPC 連線")
 
-    monkeypatch.setattr(rpc, "_open_transport", _must_not_open)
+    monkeypatch.setattr(rpc, "_open_transports", _must_not_open)
     client = rpc.RichPresenceClient()
     assert client.apply(None, "", 60.0) == "disabled"
 
@@ -1207,7 +1276,7 @@ def test_close_survives_a_pipe_that_is_already_gone(monkeypatch):
 
 
 def test_close_on_a_client_that_never_connected_is_a_no_op(monkeypatch):
-    monkeypatch.setattr(rpc, "_open_transport", lambda: None)
+    monkeypatch.setattr(rpc, "_open_transports", lambda: ())
     rpc.RichPresenceClient().close()
 
 
@@ -1324,17 +1393,15 @@ def test_closing_a_transport_never_raises(kwargs):
     rpc._Transport(**resolved).close()
 
 
-# --- `_open_transport`：掃 discord-ipc-0 ~ 9 --------------------------------
+# --- `_open_transports`：掃 discord-ipc-0 ~ 9 --------------------------------
 
 def test_the_named_pipe_scan_stops_at_the_first_one_that_opens(monkeypatch):
     """桌面程式可能開在 0 ~ 9 的任何一個（多開 / Canary / 之前沒收乾淨）。
 
-    這裡換掉 `builtins.open`，但只攔 discord pipe 路徑，其餘一律轉給真的
-    `open`——否則 pytest 自己的 I/O 會一起被攔走。"""
+    用假管道避免連上真的桌面程式。"""
     if sys.platform != "win32":
         pytest.skip("named pipe 掃描是 Windows 專屬分支")
     tried = []
-    real_open = builtins.open
 
     def _fake_open(path, *args, **kwargs):
         if isinstance(path, str) and "discord-ipc-" in path:
@@ -1342,10 +1409,10 @@ def test_the_named_pipe_scan_stops_at_the_first_one_that_opens(monkeypatch):
             if path.endswith("-3"):
                 return io.BytesIO()
             raise OSError("pipe busy")
-        return real_open(path, *args, **kwargs)
+        raise AssertionError(path)
 
-    monkeypatch.setattr(builtins, "open", _fake_open)
-    transport = rpc._open_transport()
+    monkeypatch.setattr(rpc, "_WindowsPipe", _fake_open)
+    transport = next(rpc._open_transports(), None)
     assert transport is not None
     assert transport.path.endswith("-3")
     assert len(tried) == 4, "找到就該停手，不該把 10 條都掃完"
@@ -1356,16 +1423,15 @@ def test_no_named_pipe_at_all_is_none_not_an_exception(monkeypatch):
     if sys.platform != "win32":
         pytest.skip("named pipe 掃描是 Windows 專屬分支")
     tried = []
-    real_open = builtins.open
 
     def _fake_open(path, *args, **kwargs):
         if isinstance(path, str) and "discord-ipc-" in path:
             tried.append(path)
             raise OSError("no such pipe")
-        return real_open(path, *args, **kwargs)
+        raise AssertionError(path)
 
-    monkeypatch.setattr(builtins, "open", _fake_open)
-    assert rpc._open_transport() is None
+    monkeypatch.setattr(rpc, "_WindowsPipe", _fake_open)
+    assert next(rpc._open_transports(), None) is None
     assert len(tried) == 10, "0 ~ 9 都要掃過才能說沒有"
 
 
@@ -1401,7 +1467,7 @@ def test_the_unix_socket_scan_closes_the_ones_it_could_not_connect(
             self.closed = True
 
     monkeypatch.setattr(socket, "socket", _Sock)
-    transport = rpc._open_transport()
+    transport = next(rpc._open_transports(), None)
     assert transport is not None
     assert transport.path.endswith("-1")
     assert made[0].closed is True, "連不上的 socket 沒被關掉 → fd 會累積"
@@ -1414,7 +1480,7 @@ def test_a_socket_that_also_fails_to_close_does_not_stop_the_scan(
     """收拾失敗路徑的程式碼自己也會失敗。
 
     這裡的 `close()` 是在收拾一條**本來就連不上**的 socket；讓它的例外逸出的
-    話，整個 `_open_transport` 會炸掉，於是後面那條真的連得上的 pipe 永遠掃不
+    話，整個 `_open_transports` 會炸掉，於是後面那條真的連得上的 pipe 永遠掃不
     到——presence 從此不會再啟動，而原因是一個 fd 沒關成功。"""
     monkeypatch.setattr(rpc, "_running_on_windows", lambda: False)
     monkeypatch.setattr(socket, "AF_UNIX", 1, raising=False)
@@ -1438,7 +1504,7 @@ def test_a_socket_that_also_fails_to_close_does_not_stop_the_scan(
             raise OSError("handle already invalid")
 
     monkeypatch.setattr(socket, "socket", _Sock)
-    transport = rpc._open_transport()
+    transport = next(rpc._open_transports(), None)
     assert transport is not None, "收拾第一條的例外把整輪掃描帶走了"
     assert transport.path.endswith("-1")
 
@@ -1455,7 +1521,7 @@ def test_a_socket_that_cannot_even_be_created_is_skipped(monkeypatch, tmp_path):
         raise OSError("too many open files")
 
     monkeypatch.setattr(socket, "socket", _cannot_create)
-    assert rpc._open_transport() is None
+    assert next(rpc._open_transports(), None) is None
 
 
 def test_the_unix_scan_returns_none_when_nothing_is_there(monkeypatch, tmp_path):
@@ -1467,13 +1533,13 @@ def test_the_unix_scan_returns_none_when_nothing_is_there(monkeypatch, tmp_path)
         raise AssertionError("路徑都不存在，不該去建 socket")
 
     monkeypatch.setattr(socket, "socket", _must_not_construct)
-    assert rpc._open_transport() is None
+    assert next(rpc._open_transports(), None) is None
 
 def test_the_posix_seam_is_the_one_production_actually_reads(monkeypatch, tmp_path):
     """接縫換成「不是 Windows」之後，正式碼**絕對不可以**去碰具名管道。
 
     這支釘的是 2026-09-12 真的發生過的事，而且它是這一族測試裡唯一**不看人臉色**的
-    那一支。當天的情況：`_open_transport` 的述詞從 `sys.platform == "win32"` 改成
+    那一支。當天的情況：`_open_transports` 的述詞從 `sys.platform == "win32"` 改成
     `os.name == "nt"`，四支模擬 POSIX 的測試卻還在換 `sys.platform`——**替身換掉的
     接縫已經不是正式碼在讀的那一個**，於是 Windows 分支照跑、連上真的桌面程式、
     回傳一個真的 transport。
@@ -1491,19 +1557,18 @@ def test_the_posix_seam_is_the_one_production_actually_reads(monkeypatch, tmp_pa
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
     opened: list[str] = []
-    real_open = builtins.open
 
     def _spy(path, *args, **kwargs):
         opened.append(str(path))
-        return real_open(path, *args, **kwargs)
+        raise AssertionError(path)
 
-    monkeypatch.setattr(builtins, "open", _spy)
-    rpc._open_transport()
+    monkeypatch.setattr(rpc, "_WindowsPipe", _spy)
+    next(rpc._open_transports(), None)
 
     pipes = [p for p in opened if "pipe" in p.lower()]
     assert not pipes, (
         f"接縫說「不是 Windows」，正式碼卻還是去開了具名管道：{pipes}。"
-        "代表 `_open_transport` 沒有讀 `_running_on_windows()`，而是自己又寫了一次"
+        "代表 `_open_transports` 沒有讀 `_running_on_windows()`，而是自己又寫了一次"
         "平台判斷——測試替身於是換不到它。這正是 2026-09-12 那次的形狀，"
         "當時的症狀是連上真的桌面程式並回傳一個真的 transport。")
 def test_the_platform_seam_actually_reads_the_platform():
@@ -1579,7 +1644,7 @@ def test_a_success_clears_the_previous_failure_detail(monkeypatch):
     `status()["last_error"]` 會一直掛著那句 rejection，狀態指令看起來像 RPC 還壞著。
     """
     transport = _ScriptedTransport(_READY, _REJECTED, _ACCEPTED)
-    monkeypatch.setattr(rpc, "_open_transport", lambda: transport)
+    monkeypatch.setattr(rpc, "_open_transports", lambda: (transport,))
     client = rpc.RichPresenceClient()
     assert client.apply({"details": "a"}, "cid", 0.0) == "rejected"
     assert client.status()["last_error"], "被拒卻沒記下細節"
@@ -1601,7 +1666,7 @@ def test_a_recurring_failure_is_logged_again_after_an_intervening_success(
     這裡的靜默。
     """
     transport = _ScriptedTransport(_READY, _REJECTED, _ACCEPTED, _REJECTED)
-    monkeypatch.setattr(rpc, "_open_transport", lambda: transport)
+    monkeypatch.setattr(rpc, "_open_transports", lambda: (transport,))
     client = rpc.RichPresenceClient()
     assert client.apply({"details": "a"}, "cid", 0.0) == "rejected"
     capsys.readouterr()

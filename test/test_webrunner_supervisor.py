@@ -156,6 +156,12 @@ def sup_env(monkeypatch):
 
     monkeypatch.setattr(b, "time", fake_time)
     monkeypatch.setattr(b, "asyncio", _AsyncioProxy())
+    async def _no_launchers():
+        return [], True
+
+    monkeypatch.setattr(b, "_launcher_scan", _no_launchers)
+    monkeypatch.setattr(b, "_load_pid", lambda: (None, True))
+    monkeypatch.setattr(b, "_pid_alive", lambda _pid: False)
     monkeypatch.setattr(b, "_spawn_webrunner", fake_spawn)
     monkeypatch.setattr(b, "_acquire_chrome_slot_for_respawn", fake_acquire)
     monkeypatch.setattr(b, "_release_chrome_slot",
@@ -310,6 +316,13 @@ def test_a_blocked_generation_stops_instead_of_respawning(sup_env):
     assert sup_env.cleared == 1, "pid 檔沒清掉的話，下一次 `/run` 會以為還有人在跑"
 
 
+def test_profile_failure_never_reports_an_account_block(sup_env):
+    _start(sup_env, rc=_supervisor.RC_PROFILE_CHANGED, alive=100.0)
+    assert _run(sup_env) == (None, None, None)
+    assert not sup_env.spawns and "生成設定" in _said(sup_env)
+    assert "帳號" not in _said(sup_env)
+
+
 def test_the_blocked_notice_failing_still_clears_the_state(sup_env):
     """通知送不出去不可以讓清理跳過。
 
@@ -454,7 +467,7 @@ def test_repeated_instant_crashes_give_up_instead_of_churning(sup_env):
     assert "supervisor 放棄重啟" in _said(sup_env)
     assert (proc, pid, variant) == (None, None, None)
     # 每一次重生前會清一次 pid 檔，放棄的那一次再清一次——所以是重生次數 ＋ 1。
-    assert sup_env.cleared == len(sup_env.spawns) + 1
+    assert sup_env.cleared == 1
 
 
 def test_a_healthy_run_clears_the_rapid_fail_count(sup_env):
@@ -510,7 +523,7 @@ def test_repeated_zero_progress_rounds_give_up(sup_env):
     assert len(sup_env.spawns) == b.WEBRUNNER_ZERO_PROGRESS_GIVEUP_COUNT - 1
     assert "都沒有產出任何圖" in _said(sup_env)
     assert (proc, pid, variant) == (None, None, None)
-    assert sup_env.cleared == len(sup_env.spawns) + 1
+    assert sup_env.cleared == 1
 
 
 def test_one_productive_round_clears_the_zero_progress_count(sup_env):
@@ -911,3 +924,20 @@ def test_a_batch_that_came_back_as_a_single_image_server_is_respawned(sup_env):
         f"rc=5 之後應該重生同一個變體一次，實際 {sup_env.spawns}")
     assert "產圖已自動停止" not in said, "rc=5 被當成「需要人處理」了"
     assert "放棄重啟" not in said
+@pytest.mark.parametrize("source", ["pid", "unreadable", "launcher", "unknown"])
+def test_respawn_rechecks_ownership_after_backoff(sup_env, monkeypatch, source):
+    _start(sup_env, rc=1, alive=120.0)
+
+    async def scan():
+        return ([42] if source == "launcher" else []), source != "unknown"
+
+    def takeover(_delay):
+        monkeypatch.setattr(b, "_launcher_scan", scan)
+        monkeypatch.setattr(b, "_load_pid", lambda: (
+            42 if source == "pid" else None, source != "unreadable"))
+
+    sup_env.on_sleep = takeover
+    _run(sup_env)
+    assert sup_env.sleeps and not sup_env.spawns and not sup_env.cleared
+    assert sup_env.released == len(sup_env.acquired)
+    assert "異常結束" not in _said(sup_env)

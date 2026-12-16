@@ -295,7 +295,7 @@ def _run_all():
 # ===========================================================================
 
 def _png(folder: Path, index: int, stamp: str = "20260906_120000") -> None:
-    (folder / f"char_{index:04d}_{stamp}.png").write_bytes(b"x")
+    (folder / f"char_{index:04d}_{stamp}.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
 
 
 def test_a_missing_folder_starts_from_one(tmp_path):
@@ -327,7 +327,7 @@ def test_files_that_do_not_match_the_pattern_are_counted_but_not_indexed(
         tmp_path):
     """人手放進去的圖、或別的工具產的圖，不該被拿來推算編號。"""
     _png(tmp_path, 7)
-    (tmp_path / "screenshot.png").write_bytes(b"x")
+    (tmp_path / "screenshot.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
     count, nxt = rp.folder_image_stats(tmp_path)
     assert count == 2
     assert nxt == 8, "非本專案命名的檔案影響了編號"
@@ -341,7 +341,7 @@ def test_only_png_files_count(tmp_path):
 
 
 def test_the_suffix_match_is_case_insensitive(tmp_path):
-    (tmp_path / "char_0003_20260906_120000.PNG").write_bytes(b"x")
+    (tmp_path / "char_0003_20260906_120000.PNG").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
     assert rp.folder_image_stats(tmp_path) == (1, 4)
 
 
@@ -355,7 +355,7 @@ def test_an_uppercase_suffix_cannot_cause_a_filename_collision(tmp_path):
     小於已存在的最大編號，下一張圖直接**覆寫掉上一輪的成果**，而且沒有任何錯誤。
     """
     _png(tmp_path, 1)
-    (tmp_path / "char_0009_20260906_120000.PNG").write_bytes(b"x")
+    (tmp_path / "char_0009_20260906_120000.PNG").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
     count, nxt = rp.folder_image_stats(tmp_path)
     assert count == 2
     assert nxt == 10, f"下一張要從 10 開始，實際 {nxt} —— 會撞到已存在的編號"
@@ -376,7 +376,7 @@ def test_a_file_in_place_of_the_folder_is_not_fatal(tmp_path):
 def test_only_files_with_no_parsable_index_fall_back_to_the_count(tmp_path):
     """一張都解不出編號時退回「張數 ＋ 1」——保守，至少不會撞到已存在的編號。"""
     for name in ("a.png", "b.png"):
-        (tmp_path / name).write_bytes(b"x")
+        (tmp_path / name).write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
     assert rp.folder_image_stats(tmp_path) == (2, 3)
 
 

@@ -47,6 +47,7 @@ import inspect
 import os
 import sys
 import types
+from unittest.mock import Mock
 from collections import Counter
 from pathlib import Path
 
@@ -899,3 +900,15 @@ def test_ordinary_chatter_in_the_channel_is_ignored(armed):
     assert message.replies == []
     assert b._METRICS_CMD_COUNTS == Counter()
     assert _audit_lines(armed) == []
+
+def test_degraded_lock_blocks_stateful_bot_before_login(monkeypatch, capsys):
+    monkeypatch.setattr(b, "_PRESENCE_ONLY", b._PRESENCE_ONLY)
+    monkeypatch.setattr(b._platform_runtime, "ensure_state_dir", lambda *_a, **_k: None)
+    lock = Mock(degraded=True)
+    monkeypatch.setattr(b, "acquire_single_instance_lock", lambda path: lock)
+    read_token = Mock(side_effect=AssertionError("unexpected login"))
+    monkeypatch.setattr(b, "read_token", read_token)
+    assert b.main([]) == b.RC_ALREADY_RUNNING
+    read_token.assert_not_called()
+    lock.release.assert_called_once_with()
+    assert "lock unavailable" in capsys.readouterr().err

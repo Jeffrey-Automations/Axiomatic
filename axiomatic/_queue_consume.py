@@ -61,6 +61,22 @@ def is_end_marker(entry: str) -> bool:
     return entry.strip().lower() == END_SENTINEL
 
 
+def consume(queues, batch, skip: int, *, end_token: str = END_SENTINEL):
+    """Return the four remaining lists, preserving defaults needed by skipped rows."""
+    prompts = queues[0]
+    last = (max(map(len, queues)) <= skip + 1
+            or (skip + 1 < len(prompts)
+                and prompts[skip + 1].strip().lower() == end_token))
+    result = []
+    for index, (entries, value) in enumerate(zip(queues, batch, strict=True)):
+        remaining = list(entries)
+        if (skip < len(entries) and entries[skip] == value
+                and (index == 2 or should_pop_at(len(entries), skip, last))):
+            remaining.pop(skip)
+        result.append(remaining)
+    return tuple(result)
+
+
 # 決策動作（step 2 終止判斷的三種結果）。
 ACTION_BREAK = "break"            # 沒有真實工作（也沒有 fallback 單發要做）→ 收工
 ACTION_GENERATE = "generate"      # 有真實工作，產 pairs[skip]
@@ -109,7 +125,7 @@ def decide(
     終止順序（嚴格照此）：
       A. real_nonempty = 任一真實佇列（fallback 前）非空。
       B. not real_nonempty：
-         - produced == 0 且有任何 fallback 作用中 → 只產一個 fallback 角色
+         - produced == 0 且 skip == 0 且有任何 fallback 作用中 → 只產一個 fallback 角色
            （ACTION_FALLBACK_SINGLE）；
          - 否則 ACTION_BREAK。
          理由：pair_todos 的 n = max(len) 由最長佇列驅動；fallback 清單長度 1 只
@@ -126,7 +142,7 @@ def decide(
 
     if not real_nonempty:
         any_fallback = fb_p or fb_1 or fb_2 or fb_u
-        if produced == 0 and any_fallback:
+        if produced == 0 and skip == 0 and any_fallback:
             pairs = pair_todos(*eff)
             # 真實佇列全空時 eff 仍可能算出 >1 批（例如某 fallback 清單長度 > 1，
             # 但那不該發生：fallback 一律是單筆 .md）。保險取 pairs[0]。
@@ -136,7 +152,11 @@ def decide(
             return Decision(ACTION_FALLBACK_SINGLE, batch, pairs, eff, fb)
         return Decision(ACTION_BREAK, None, [], eff, fb)
 
-    pairs = pair_todos(*eff)
+    if real_2 and len(eff_2) == len(real_2):
+        width = max(map(len, eff))
+        pairs = pair_todos(eff_p, eff_1, real_2 + [""] * (width - len(real_2)), eff_u)
+    else:
+        pairs = pair_todos(*eff)
     if skip >= len(pairs):
         return Decision(ACTION_BREAK, None, pairs, eff, fb)
     batch = pairs[skip]
@@ -144,24 +164,8 @@ def decide(
 
 
 def should_pop_at(remaining_len: int, skip: int, is_last: bool) -> bool:
-    """游標位置 `ri = min(skip, remaining_len - 1)` 那筆該不該 pop。
-
-    沿用既有 `_can_pop`：該清單剩餘長度 > 1（游標位置不是被 padding 重複的最後
-    一筆）或 is_last（最後一批，沒有後面的 pair 還要重用這條尾巴）才 pop。
-
-    skip == 0 時 `ri = 0`、`remaining_len > 1 or is_last` 完全等同舊版 front-pop
-    的 `_can_pop`。
-    """
-    if remaining_len <= 0:
-        return False
-    ri = min(skip, remaining_len - 1)
-    # ri 位置不是被 padding 重複的尾巴（ri < len-1），或這是最後一批。
-    return ri < remaining_len - 1 or is_last
-
-
-def pop_index(remaining_len: int, skip: int) -> int:
-    """游標對應的索引：min(skip, len-1)（短清單被 padding 時夾在最後一筆）。"""
-    return min(skip, remaining_len - 1)
+    """An earlier skipped row still owns its tail, even on the last pair."""
+    return skip < remaining_len and (skip < remaining_len - 1 or is_last)
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +254,8 @@ def simulate(
         if not u and fb_u_text is not None:
             eff_u, fb_u = [fb_u_text], True
 
+        if c2 and len(c2) < max(len(p), len(c1), len(u)):
+            eff_2.append(fb_2_text or "")
         dec = decide(p, c1, c2, u, eff_p, eff_1, eff_2, eff_u,
                      fb_p, fb_1, fb_2, fb_u, skip, produced)
 
@@ -261,6 +267,8 @@ def simulate(
 
         # step 4：end sentinel（只比對 prompt 欄、且非 fallback）。
         if not fb_p and prompt_entry.strip().lower() == end_token:
+            if skip and skip == produced:
+                break
             # 從真實 p 移掉第一個 end 行。
             for idx, rp in enumerate(p):
                 if rp.strip().lower() == end_token:
@@ -279,30 +287,8 @@ def simulate(
             skip += 1
             continue
 
-        pairs = dec.pairs
-        is_last = (len(pairs) - skip) <= 1
-
-        # 對每個非 fallback 清單，pop 游標位置那筆（含 front-match 守衛）。
-        def _pop(lst, entry, is_fb, reuse_tail=True):
-            if is_fb:
-                return
-            if not lst:
-                return
-            ri = pop_index(len(lst), skip)
-            if reuse_tail and not should_pop_at(len(lst), skip, is_last):
-                return
-            # front-match 守衛：游標位置那筆要等於剛消耗的 entry 才 pop。
-            if lst[ri] != entry:
-                return
-            lst.pop(ri)
-
-        _pop(p, prompt_entry, fb_p)
-        _pop(c1, entry1, fb_1)
-        # Real Character 2 entries are one-shot. Once the queue is exhausted,
-        # later Character 1 batches must get an empty char2 (or the configured
-        # fallback), never a repeated stale final entry.
-        _pop(c2, entry2, fb_2, reuse_tail=False)
-        _pop(u, undesired_entry, fb_u)
+        p, c1, c2, u = consume((p, c1, c2, u), dec.batch, skip,
+                               end_token=end_token)
 
         if fallback_single:
             break
@@ -345,9 +331,9 @@ def reference_snapshot(
         return lst + [lst[-1]] * (n - len(lst))
 
     # Real char2 entries are consumed once each. A char2 fallback remains a
-    # persistent default, but a short real queue is blank after it runs out.
+    # persistent default once the real queue has run out.
     if real_2:
-        snap_2 = list(real_2) + [""] * (n - len(real_2))
+        snap_2 = list(real_2) + [fb_2_text or ""] * (n - len(real_2))
     else:
         snap_2 = _repeat_tail(eff_2)
     pairs = list(zip(_repeat_tail(eff_p), _repeat_tail(eff_1),
@@ -367,7 +353,8 @@ def reference_snapshot(
             stopped_by_end = True
             break
         batches.append((pe, e1, e2, eu))
-        is_last_pair = pair_idx == len(pairs) - 1
+        is_last_pair = (pair_idx == len(pairs) - 1
+                        or (not fb_p and pairs[pair_idx + 1][0].strip().lower() == end_token))
 
         def _can_pop(remaining):
             return len(remaining) > 1 or is_last_pair

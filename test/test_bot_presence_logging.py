@@ -513,7 +513,7 @@ def probe_status(tmp_path, monkeypatch):
     monkeypatch.setattr(pp, "probe_foreground_music", lambda: None)
     monkeypatch.setattr(pp, "probe_game_process", lambda: None)
     monkeypatch.setattr(pp, "probe_priority_game", lambda: None)
-    monkeypatch.setattr(pp, "probe_claude_code", lambda: None)
+    monkeypatch.setattr(pp, "probe_ai_tools", lambda: {})
     monkeypatch.setattr(pp, "bot_activity_from_signals", lambda signals: None)
     monkeypatch.setattr(pp, "rpc_activity_from_signals", lambda signals: None)
     monkeypatch.setattr(b, "discord_rpc", None)   # 跳過本機 RPC 那一段
@@ -526,6 +526,15 @@ def probe_status(tmp_path, monkeypatch):
         return msg.sent[0]
 
     return _run
+
+
+@pytest.mark.parametrize("kind, name", list(b.presence_probe.AI_TOOLS.items()))
+def test_probe_status_masks_ai_kind_and_display_name(probe_status, monkeypatch, kind, name):
+    for target in ("bot_activity_from_signals", "rpc_activity_from_signals"):
+        monkeypatch.setattr(b.presence_probe, target, lambda _: {"kind": kind, "name": name})
+    text = probe_status({})
+    assert text.count("✅ `AI 工具`") == 2
+    assert kind not in text.lower() and name not in text
 
 
 @pytest.mark.parametrize("asker, shows_title", [(None, False), ("owner", True), ("other", False)])
@@ -805,7 +814,7 @@ def probe_loop(monkeypatch):
         if state.probes > state.ticks + 3:
             raise _LoopDone("sleep 的煞車沒生效——迴圈可能已經不 sleep 了")
         return _next(state.signals, {"game": None, "music_strict": None,
-                                     "music_any": None, "claude": None})
+                                     "music_any": None})
 
     def fake_bot_activity(signals):
         state.seen_signals.append(signals)
@@ -892,7 +901,7 @@ def test_a_failing_signal_probe_does_not_kill_the_loop(probe_loop, capsys):
     """
     probe_loop.signals.append(RuntimeError("SMTC 子行程逾時"))
     probe_loop.signals.append({"game": "Endfield", "music_strict": None,
-                               "music_any": None, "claude": None})
+                               "music_any": None})
     probe_loop.bot.extend([None, _game_probe()])
     _run_loop(probe_loop, ticks=2)
     assert len(probe_loop.seen_signals) == 2, "第一個 tick 炸掉就沒有第二個了"
@@ -980,6 +989,8 @@ def test_a_changed_probe_is_announced_again(probe_loop, capsys, second):
 
 @pytest.mark.parametrize("probe, shape", [
     ({"kind": "playing", "name": "Endfield"}, "game"),
+    ({"kind": "codex", "name": "Codex"}, "game"),
+    ({"kind": "agy", "name": "Agy"}, "game"),
     ({"kind": "claude", "name": "Claude Code"}, "game"),
     ({"kind": "listening", "name": "Bohemian Rhapsody"}, "listening"),
     ({"kind": "watching", "name": "沒人接線過的種類"}, "none"),
@@ -1040,7 +1051,7 @@ def test_the_substitute_signals_have_the_same_shape_as_a_real_probe(monkeypatch)
     monkeypatch.setattr(pp, "probe_game_process", lambda: None)
     monkeypatch.setattr(pp, "probe_smtc_raw_async", _no_smtc)
     monkeypatch.setattr(pp, "probe_foreground_music", lambda: None)
-    monkeypatch.setattr(pp, "probe_claude_code", lambda: None)
+    monkeypatch.setattr(pp, "probe_ai_tools", lambda: {})
     real = set(asyncio.run(pp.probe_signals_async()))
     assert real, "positive control：真的探測回了一個空 dict，下面的比對沒有意義"
     assert _fallback_signal_keys() == real

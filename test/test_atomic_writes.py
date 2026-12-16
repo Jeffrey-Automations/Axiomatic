@@ -9,11 +9,6 @@
 
 這支測試用 AST 找出「對已知跨行程檔案常數的寫入」，要求它們走原子寫入家族。
 
-**唯一的例外是 todo 佇列**，而且是刻意的：使用者常把佇列檔開在編輯器裡看它即時
-消化，`os.replace` 會換掉 inode，編輯器會判定「檔案被刪掉又重建」而每次 pop 都
-跳對話框。就地覆寫則讓沒有未存編輯的開啟檔靜默重載。理由與代價寫在
-`_webrunner_shared.write_todo_characters` 的 docstring 與 `CLAUDE.md` 裡；這裡把
-它列成明確的白名單，才不會有人「順手修好」它。
 """
 import ast
 import os
@@ -63,16 +58,9 @@ _CROSS_PROCESS_CONSTANTS = {
 
 # 允許的寫入方式（同目錄 temp → os.replace 的各家實作）。
 _ATOMIC_WRITERS = {
-    "_atomic_write_text", "_atomic_write_bytes", "_safe_write",
+    "_atomic_write_text", "_atomic_write_bytes", "_safe_write", "atomic_text", "replace_retry",
     "atomic_write_text", "_atomic_write", "_atomic_write_config",
     "os.replace", "replace",
-}
-
-# 刻意非原子的例外，連理由一起列管。
-_DELIBERATE_EXCEPTIONS = {
-    "write_todo_characters": (
-        "todo 佇列刻意就地覆寫：os.replace 換掉 inode 會讓開著檔案的編輯器每次 "
-        "pop 都跳「檔案被刪掉又重建」對話框。見該函式的 docstring 與 CLAUDE.md。"),
 }
 
 # 掃描範圍是**算出來的**，不是手寫的模組清單。
@@ -317,18 +305,15 @@ def test_cross_process_files_are_written_atomically(path):
     violations = [
         f"{source}:{lineno} 直接寫 `{const}`（在 `{func or '<module>'}` 裡）"
         for lineno, const, func in _non_atomic_writes(path)
-        if func not in _DELIBERATE_EXCEPTIONS
     ] + [
         f"{source}:{lineno} 經由 `{func}()` 的參數寫 `{const}`"
         for lineno, const, func in _indirect_non_atomic_writes(path)
-        if func not in _DELIBERATE_EXCEPTIONS
     ]
     assert not violations, (
         "以下跨行程檔案不是原子寫入：\n  " + "\n  ".join(violations)
         + "\n改走 `_atomic_write_text` / `_run_progress.atomic_write_text` "
           "（同目錄 temp → `os.replace`）。半寫入不會讓讀取端崩潰，只會讓它讀成"
-          "別的內容——那是沒有人看得出來的錯誤。"
-          "\n真的要例外就寫進 `_DELIBERATE_EXCEPTIONS`，連理由一起。")
+          "別的內容——那是沒有人看得出來的錯誤。")
 
 
 @pytest.mark.parametrize("path", _SOURCES, ids=_SOURCE_IDS)
@@ -548,7 +533,7 @@ def test_the_real_pid_file_writer_would_be_caught_if_it_stopped_being_atomic(
     """
     real = PKG_ROOT.parent / "start_webrunner.py"
     source = real.read_text(encoding="utf-8")
-    anchor = "atomic_write_text(WEBRUNNER_PID_FILE"
+    anchor = "atomic_text(WEBRUNNER_PID_FILE"
     assert anchor in source, (
         f"`{anchor}…` 不在 `start_webrunner.py` 裡了。寫法換了就把這裡的錨點一起"
         "換掉——別把這支測試刪掉，它是這個檔案唯一的端對端證明。")
@@ -562,37 +547,52 @@ def test_the_real_pid_file_writer_would_be_caught_if_it_stopped_being_atomic(
         "掃描範圍或常數名對不上磁碟上那一行了。")
 
 
-def test_the_todo_queue_exception_is_still_the_only_one_and_still_explained():
-    """例外清單要小，而且每一筆都要有理由——這是它不會慢慢長大的唯一保障。"""
-    assert set(_DELIBERATE_EXCEPTIONS) == {"write_todo_characters"}
-    for name, reason in _DELIBERATE_EXCEPTIONS.items():
-        assert len(reason) > 40, f"{name} 的例外理由太短，寫清楚為什麼"
+def test_todo_pop_failure_preserves_the_complete_queue(tmp_path, monkeypatch):
+    import _webrunner_shared as ws
+    target = tmp_path / "todo_prompt.md"
+    target.write_text("a\nb\n", encoding="utf-8")
+
+    def _fail(source, destination):
+        assert source.parent == destination.parent
+        assert source.read_text(encoding="utf-8") == "b\n"
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", _fail)
+    with pytest.raises(OSError, match="replace failed"):
+        ws.write_todo_characters(target, ["b"])
+    assert target.read_text(encoding="utf-8") == "a\nb\n"
+    assert list(tmp_path.iterdir()) == [target]
 
 
-def test_the_atomic_helpers_all_use_replace_onto_the_target():
-    """每個實作都必須是「同目錄 temp → os.replace」，不能只是換個名字的覆寫。"""
+def test_the_atomic_helpers_all_use_replace_onto_the_target(tmp_path, monkeypatch):
     import _run_progress
     import _batch_config
     import discord_bot
 
-    for module, name in ((_run_progress, "atomic_write_text"),
-                         (_batch_config, "_atomic_write_config"),
-                         (discord_bot, "_atomic_write_text"),
-                         (discord_bot, "_atomic_write_bytes")):
-        source = ast.parse(
-            Path(module.__file__).read_text(encoding="utf-8"))
-        target = next(
-            (node for node in ast.walk(source)
-             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-             and node.name == name), None)
-        assert target is not None, f"{module.__name__} 少了 {name}"
-        body = ast.unparse(target)
-        assert "os.replace" in body, (
-            f"{module.__name__}.{name} 沒有用 `os.replace`，那就不是原子寫入")
-        # 有的實作把 temp 路徑放在模組常數裡（`_BATCH_CONFIG_TMP`），所以不分
-        # 大小寫比對。
-        assert "tmp" in body.lower(), (
-            f"{module.__name__}.{name} 應該先寫同目錄的 temp 檔")
+    target = tmp_path / "state.json"
+    monkeypatch.setattr(_batch_config, "BATCH_CONFIG_FILE", target)
+    replace = os.replace
+    sources = []
+
+    def record(src, dst):
+        assert dst == target and src.parent == dst.parent
+        assert src != dst and src.suffix == ".tmp"
+        assert dst.read_bytes() == b"previous"
+        sources.append(src)
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", record)
+    for index, write in enumerate((
+        lambda: _run_progress.atomic_write_text(target, "new"),
+        lambda: _batch_config._atomic_write_config({"test": 1}),
+        lambda: discord_bot._atomic_write_text(target, "new"),
+        lambda: discord_bot._atomic_write_bytes(target, b"new"),
+    ), 1):
+        target.write_bytes(b"previous")
+        write()
+        assert len(set(sources)) == index
+        assert target.read_bytes() != b"previous"
+        assert not sources[-1].exists()
 
 
 def test_atomic_write_actually_replaces_and_leaves_no_temp(tmp_path):

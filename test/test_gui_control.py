@@ -708,6 +708,7 @@ def test_text_commands_report_unavailable_ocr_instead_of_raising(monkeypatch):
         def set_tesseract_cmd(_path):
             pass
 
+    monkeypatch.setattr(gui, "_OCR_CONFIGURED", True)
     monkeypatch.setattr(gui, "load_ac", lambda: _Backend)
     monkeypatch.setattr(gui, "ocr_lang_for", lambda target, lang=None: "eng")
     monkeypatch.setattr(gui, "ocr_status",
@@ -976,22 +977,7 @@ def test_ocr_status_and_ocr_lang_for_agree_about_zero_language_data(monkeypatch)
 # 辨識語言的自動判斷
 # --------------------------------------------------------------------------
 class _FakeOcrLangs:
-    """`_load_ocr()` 的替身，用來控制「已安裝的語言」這個答案。
-
-    ⚠️ **要換掉的是 `_load_ocr`，不是 `ocr_languages`。** 換掉後者會讓「那個旗標是
-    在哪裡被算出來的」這道接縫整個看不見：把 `except: return [], False` 寫成
-    `return [], True`（把「問不到」誤標成「問到了、是空的」）——一個會讓沒裝引擎的
-    機器上每一個辨識指令都硬失敗的回歸——在只換 `ocr_languages` 的測試底下**全綠**。
-
-    ⚠️ 這個替身還有第二個作用：簽章裡**沒有** `cached` 參數。哪天有人為了「省一次
-    子行程」加上 `get_languages(config="", cached=True)`，這裡會當場 `TypeError`，
-    而不是安靜地把一次早期的空清單快取成整個行程的答案。
-
-    ⚠️ 順帶記一個踩過的坑：`monkeypatch.setattr(gui, "ocr_languages",
-    lambda: ["chi_tra", "eng"])` 這種**兩元素 list** 的替身，會被
-    `langs, known = ocr_languages()` **靜靜解包**成兩個字串（`langs="chi_tra"`、
-    `known="eng"`），不會報錯，只會讓後面的成員檢查全部答錯。
-    """
+    """替換函式庫的語言清單，保留 ocr_languages 對未知和空清單的判定。"""
 
     def __init__(self, langs):
         self._langs = langs
@@ -1116,6 +1102,7 @@ def _stub_backend(monkeypatch, *, matches=(), words=()):
     _FakeOcrBackend.calls = []
     _FakeOcrBackend.matches = list(matches)
     _FakeOcrBackend.words = list(words)
+    monkeypatch.setattr(gui, "_OCR_CONFIGURED", True)
     monkeypatch.setattr(gui, "load_ac", lambda: _FakeOcrBackend)
     monkeypatch.setattr(gui, "ocr_lang_for", lambda target, lang=None: "chi_tra")
     return _FakeOcrBackend

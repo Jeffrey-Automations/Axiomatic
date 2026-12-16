@@ -585,6 +585,13 @@ class TelegramTransport(ChatTransport):
             await asyncio.sleep(_TYPING_REFRESH_SEC)
 
     async def close(self) -> None:
+        pending = self._inflight.difference({asyncio.current_task()})
+        if pending:
+            # 先讓剛收下的更新執行一輪，否則 offset 已前進，連同步指令也會遺失。
+            _, pending = await asyncio.wait(pending, timeout=0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         session = self._session
         self._session = None
         if session is not None and not session.closed:

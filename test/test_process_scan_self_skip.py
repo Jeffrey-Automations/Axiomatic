@@ -160,10 +160,10 @@ _READ_ONLY_SCANS = {
         "presence 用：比對 exe 名稱決定要顯示哪個遊戲，只讀不動手。",
     ("presence_probe.py", "probe_game_process"):
         "presence 用：同一族的次要比對，一樣只讀 exe 名稱。",
+    ("wake_autostart.py", "_profile_processes"):
+        "確認專案是否執行中，決定能否選擇生成 profile。",
     ("presence_probe.py", "list_running_processes"):
-        "診斷用的行程列表，端給人看，沒有任何呼叫端拿它去殺東西。",
-    ("presence_probe.py", "probe_claude_code"):
-        "presence 用，偵測開發工具。",
+        "診斷讀取行程名稱，活動偵測另查父子關係和 Node 入口，皆唯讀。",
     ("_resource_report.py", "_psutil_rows"):
         "`/proc usage` 的資源報告：只讀名稱／記憶體／CPU／啟動時間端給人看，"
         "整個模組一個終止呼叫都沒有，也沒有任何呼叫端拿這份名單去殺東西。",

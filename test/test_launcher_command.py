@@ -18,6 +18,7 @@
 """
 import ast
 import asyncio
+import json
 import os
 import sys
 import types
@@ -367,6 +368,7 @@ def test_terminate_launcher_pids_does_not_tree_kill(monkeypatch):
     forced: list[int] = []
     monkeypatch.setattr(pc, "_pid_alive", lambda pid: pid != 3)
     monkeypatch.setattr(pc, "_force_kill_pid", lambda pid: forced.append(pid))
+    monkeypatch.setattr(pc, "_still_runs_script", lambda *_: True)
     assert pc.terminate_launcher_pids([1, 2, 3]) == 2
     assert forced == [1, 2]            # 3 已經死了，不重複動手
 
@@ -380,6 +382,7 @@ def test_terminate_launcher_pids_does_not_tree_kill(monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(pc, "_pid_alive", lambda pid: True)
     monkeypatch.setattr(pc, "_run_taskkill", lambda args: issued.append(list(args)))
+    monkeypatch.setattr(pc, "_still_runs_script", lambda *_: True)
     pc.terminate_launcher_pids([1, 2])
     assert issued, "應該真的組出了終止命令"
     for args in issued:
@@ -807,4 +810,8 @@ def test_a_known_mode_is_passed_through_lower_cased(env, monkeypatch, variant):
     """對照組：白名單裡的模式（大小寫不拘）照樣交出去，而且是正規化之後的樣子。"""
     calls = _arm(monkeypatch, before=(), after=(1234,))
     asyncio.run(b.cmd_launcher(_fake_message(b.OWNER_USER_ID), f"start {variant}"))
-    assert [argv[-1] for argv, _cwd in calls["spawned"]] == [str(b.LAUNCHER_SCRIPT)]
+    (argv, _cwd), = calls["spawned"]
+    # 獨立監督者接手的是 bot 這一套生成設定：命令列帶上 profile 名稱與模型清單。
+    assert argv[2:6] == [str(b.LAUNCHER_SCRIPT), "--profile", b.GENERATION_PROFILE.name,
+                         "--models-json"]
+    assert json.loads(argv[6]) == list(b.GENERATION_MODELS)

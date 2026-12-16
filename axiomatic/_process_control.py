@@ -564,6 +564,7 @@ STALE_COMPONENTS = {
         'axiomatic/_platform_runtime.py',
         'axiomatic/_process_control.py',
         'axiomatic/_process_job.py',
+        'axiomatic/_shared_files.py',
         'axiomatic/_supervisor.py',
         'axiomatic/_warn_dedup.py',
         'axiomatic/_webrunner_location.py',
@@ -594,6 +595,7 @@ STALE_COMPONENTS = {
         'axiomatic/_reply_pager.py',
         'axiomatic/_resource_report.py',
         'axiomatic/_run_progress.py',
+        'axiomatic/_shared_files.py',
         'axiomatic/_supervisor.py',
         'axiomatic/_telegram_transport.py',
         'axiomatic/_warn_dedup.py',
@@ -605,12 +607,14 @@ STALE_COMPONENTS = {
         'axiomatic/presence_probe.py',
     )),
     'batch supervisor': ('start_webrunner.py', (
+        'axiomatic/_batch_config.py',
         'axiomatic/_bot_config.py',
         'axiomatic/_chrome_slot.py',
         'axiomatic/_connectivity.py',
+        'axiomatic/_generation_config.py',
         'axiomatic/_process_control.py',
         'axiomatic/_process_job.py',
-        'axiomatic/_run_progress.py',
+        'axiomatic/_shared_files.py',
         'axiomatic/_supervisor.py',
         'axiomatic/_warn_dedup.py',
         'axiomatic/_webrunner_location.py',
@@ -626,6 +630,7 @@ STALE_COMPONENTS = {
         'axiomatic/_process_job.py',
         'axiomatic/_queue_consume.py',
         'axiomatic/_run_progress.py',
+        'axiomatic/_shared_files.py',
         'axiomatic/_supervisor.py',
         'axiomatic/_warn_dedup.py',
         'axiomatic/_webrunner_location.py',
@@ -1027,11 +1032,28 @@ def _find_all_webrunner_pids(
 # 共用同一個 event loop，所以呼叫端一律用 `asyncio.to_thread(...)` 丟到執行緒，
 # 不可直接在 event loop 上跑（見該函式 docstring）。
 
+def _still_runs_script(pid: int, script: str) -> bool:
+    """延遲送訊號前重新核對行程，不對已重用或無法確認的 PID 動手。"""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        return (pid != os.getpid() and looks_like_python_process(proc.name())
+                and bool(cmdline_runs_script(proc.cmdline(), (script,)))
+                and proc.is_running())
+    except (OSError, psutil.Error):
+        return False
+
+
 def _signal_webrunner_pids(
         survivors: list[tuple[int, str]]) -> list[tuple[int, str]]:
     """對每個 survivor 送出終止訊號，回「實際送出的」清單。"""
     terminated: list[tuple[int, str]] = []
     for spid, script in survivors:
+        if not _still_runs_script(spid, script):
+            continue
         try:
             if os.name == "nt":
                 # Windows 沒 SIGTERM；先 try graceful taskkill /T，再 /F。
@@ -1049,7 +1071,7 @@ def _force_kill_survivors(
     """對仍活著的 pid 逐一強制終止，回「實際被強制終止的」清單。"""
     forced: list[tuple[int, str]] = []
     for spid, script in pids:
-        if _pid_alive(spid):
+        if _pid_alive(spid) and _still_runs_script(spid, script):
             _force_kill_pid(spid)
             forced.append((spid, script))
     return forced
@@ -1102,9 +1124,13 @@ async def _terminate_all_webrunner_instances(
     # 1. 殺已知的 tracked / adopted process（如果有）。
     pid = active_pid
     if close_process_job(tracked_proc):
-        await asyncio.to_thread(tracked_proc.wait, 10)
-        return ["已停止背景程式與其子行程"]
-    if pid is not None:
+        try:
+            await asyncio.to_thread(tracked_proc.wait, 10)
+            lines.append("已停止背景程式與其子行程")
+        except subprocess.TimeoutExpired:
+            tracked_proc.kill()
+            lines.append("已強制結束背景程式")
+    elif pid is not None:
         if tracked_proc is not None and tracked_proc.poll() is None:
             tracked_proc.terminate()
             try:
@@ -1118,13 +1144,14 @@ async def _terminate_all_webrunner_instances(
                 print(f"terminate: force-killed pid={pid} (didn't exit in 10s)",
                       file=sys.stderr)
                 lines.append("已強制結束背景程式")
-        else:
+        elif await asyncio.to_thread(_still_runs_script, pid, "webrunner_je_only.py"):
             _kill_by_pid(pid)
             for _ in range(20):  # wait up to 10s
                 if not _pid_alive(pid):
                     break
                 await asyncio.sleep(0.5)
-            if _pid_alive(pid):
+            if _pid_alive(pid) and await asyncio.to_thread(
+                    _still_runs_script, pid, "webrunner_je_only.py"):
                 await asyncio.to_thread(_force_kill_pid, pid)
                 print(f"terminate: force-killed adopted pid={pid}", file=sys.stderr)
                 lines.append("已強制結束背景程式")
@@ -1315,7 +1342,7 @@ def terminate_launcher_pids(pids: list[int]) -> int:
     """
     killed = 0
     for pid in pids:
-        if not _pid_alive(pid):
+        if not _pid_alive(pid) or not _still_runs_script(pid, LAUNCHER_SCRIPT_NAME):
             continue
         _force_kill_pid(pid)
         killed += 1

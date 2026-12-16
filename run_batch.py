@@ -31,7 +31,9 @@ sys.path.insert(0, str(REPO_ROOT / "axiomatic"))
 # _webrunner_shared 供 pause 標記路徑與 run_preflight 佇列快照，
 # _process_control 供跨平台的 PID 存活探測。
 from _process_control import _pid_alive  # noqa: E402
+from _shared_files import file_lock  # noqa: E402
 from _webrunner_shared import (  # noqa: E402
+    GENERATION_PROFILE, GENERATION_MODELS, GenerationProfileChanged, RC_PROFILE_CHANGED,
     WEBRUNNER_PAUSE_FILE,
     run_preflight,
 )
@@ -101,7 +103,8 @@ def main() -> int:
     #    檔案並停住等待；殘留時直接開跑會看起來像卡死，所以先擋下來。
     if WEBRUNNER_PAUSE_FILE.exists():
         if args.clear_pause:
-            WEBRUNNER_PAUSE_FILE.unlink(missing_ok=True)
+            with file_lock(WEBRUNNER_PAUSE_FILE):
+                WEBRUNNER_PAUSE_FILE.unlink(missing_ok=True)
             print("已清除殘留的 pause 標記")
         else:
             print(
@@ -112,12 +115,17 @@ def main() -> int:
             return 1
 
     # 3) 佇列快照 + 全空中止（與 webrunner 自己的 preflight 同一個函式）。
-    if not run_preflight(oneshot_pending=False):
-        return 1
+    try:
+        if not run_preflight(oneshot_pending=False):
+            return 0
+    except GenerationProfileChanged as error:
+        print(f"run_batch: {error}", file=sys.stderr)
+        return RC_PROFILE_CHANGED
 
     # 4) 交給 supervised launcher 實際 spawn；它自己會挑對的直譯器
     #    （.venv → py -3 → sys.executable）跑 webrunner。
-    cmd = [sys.executable, str(REPO_ROOT / "start_webrunner.py"), args.variant]
+    cmd = [sys.executable, str(REPO_ROOT / "start_webrunner.py"), args.variant,
+           *GENERATION_PROFILE.launcher_args(GENERATION_MODELS)]
     try:
         return subprocess.run(cmd, cwd=str(REPO_ROOT)).returncode
     except KeyboardInterrupt:

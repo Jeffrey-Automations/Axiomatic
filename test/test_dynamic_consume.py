@@ -135,9 +135,7 @@ def test_below_threshold_retained():
     # 'b' 未達門檻 → 留在 char1，待下輪重試。a 已 pop、c 是最後一批也 pop。
     rem_p, rem_1, rem_2, rem_u = final
     assert rem_1 == ["b"], f"char1 應剩 ['b']，得 {rem_1}"
-    # prompt=[P] padding：a 完成時 len>1 不 pop（保留尾巴），b 失敗不 pop，
-    # c 是最後一批 → is_last pop 掉 P。
-    assert rem_p == [], f"prompt 應清空（最後一批 pop），得 {rem_p}"
+    assert rem_p == ["P"], "保留的 b 仍需要 P"
     print(f"  OK — char1 剩 {rem_1}（保留失敗的 'b'），prompt 剩 {rem_p}")
     print("  PASS\n")
 

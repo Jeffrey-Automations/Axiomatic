@@ -1475,3 +1475,33 @@ def test_the_pipe_parameter_derivation_follows_the_call_site():
     # 沒有人傳管線給它 → 不推導（否則每個叫 `stream` 的參數都會變成管線）。
     lone = ast.parse("async def _drain(stream):\n    return await stream.read()\n")
     assert not _pipe_parameters([("c.py", lone)])
+
+
+def test_cancel_while_prompt_blocked_closes_input_and_collects_pipes(monkeypatch):
+    proc = _FakeProc()
+    writing = asyncio.Event()
+    closed = []
+
+    async def blocked_write():
+        writing.set()
+        await asyncio.Future()
+
+    async def no_output():
+        await asyncio.Future()
+
+    proc.stdin.drain = blocked_write
+    proc.stdin.close = lambda: closed.append(True)
+    proc.stdout.readline = no_output
+    _install(monkeypatch, proc)
+
+    async def cancel():
+        task = asyncio.create_task(db._dorossi_via_claude_code("x" * 100000, None))
+        await writing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    leftovers = []
+    _run(cancel(), leftovers=leftovers)
+    assert closed and proc.kills and proc.stderr.read_started
+    assert not leftovers

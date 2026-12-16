@@ -296,7 +296,7 @@ py -3 install_autostart.py --remove
 
 也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 是預設），再用 `py -3 wake_autostart.py --profile v4_5` 讓**這一次**叫醒的平台 bot 與批次改用 v4_5。這個選擇不寫回 `active_profile`：叫醒起來的行程從頭到尾用 v4_5（含當機重生與 bot 用 `/run` 開始的批次），之後的登入、重新開機與不帶 `--profile` 的叫醒回到預設。指定前須停止所有平台的 bot、批次及其監督者。
 
-在專案根目錄執行以下指令。指定版本前先停止 bot、批次及監督者；第二行只叫醒平台 bot，之後用 `/run` 開始產圖，批次沿用 bot 的版本。bot 已經在跑時，`--profile` 會被拒絕。在終端機直接執行而沒有指定 `--profile` 時，會先列出版本讓你選（直接按 Enter 用預設），選到的等同 `--profile`；排程器、管線等非互動執行，以及 bot 等行程已在執行時不會詢問，照預設叫醒。
+在專案根目錄執行以下指令。指定非預設版本前先停止 bot、批次及監督者；第二行只叫醒平台 bot，之後用 `/run` 或 `/launcher start` 開始產圖，批次沿用 bot 的版本和模型清單。在終端機執行時若沒有指定 `--profile`，可從選單挑選版本，直接按 Enter 用預設。排程器、管線等非互動執行不詢問。已有專案行程在執行時，腳本會跳過選單，而且只有確認那些行程也使用目前的預設版本，才會繼續叫醒預設版本。
 
 ```powershell
 py -3 wake_autostart.py --list-profiles

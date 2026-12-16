@@ -36,9 +36,8 @@
 整個生命週期的子孫（重生的子行程、週期重啟的瀏覽器、bot 自己 spawn 的批次）都用 NAME。
 之後沒有指定的叫醒、登入觸發、重新開機一律照預設。
 
-**不會多開。** 已經有啟動器在跑的那一支直接略過（`_supervisor.other_launcher_pids`，
-只是診斷用）；就算這個判斷失準，排程器的 `IgnoreNew` 與啟動器自己的單一實例鎖也會
-擋掉第二份。
+叫醒預設版本前，會先確認正在執行的專案行程也用預設。
+需要沿用現有 bot 的設定時，在 bot 上使用 `/run` 或 `/launcher start`。
 """
 from __future__ import annotations
 
@@ -54,7 +53,7 @@ import time
 from install_autostart import (BATCH_TASK, bot_task, _schtasks,
                                _wanted_task_names)
 from axiomatic._supervisor import (
-    GENERATION_SELECTION_TTL_SEC, discard_generation_selection, other_launcher_pids,
+    GENERATION_PROFILE_ENV, GENERATION_SELECTION_TTL_SEC, discard_generation_selection, other_launcher_pids,
     write_generation_selection,
 )
 from axiomatic._process_control import (
@@ -172,7 +171,34 @@ def _read_profile_config() -> tuple[bytes, dict]:
     return raw, data
 
 
-def _profile_processes() -> tuple[list[int], bool]:
+def _uses_current_default(proc, script: Path, cmdline: list[str]) -> bool:
+    """只對已核實屬於本專案的行程判斷。舊行程可能仍用編輯前的設定。"""
+    if script.name == "wake_autostart.py":
+        return False
+    _, config = _read_profile_config()
+    default = config.get("active_profile")
+    if not default or default not in config["profiles"]:
+        return False
+    started = proc.create_time()
+    if GENERATION_CONFIG_FILE.stat().st_mtime > started:
+        return False
+    batch = GENERATION_CONFIG_FILE.with_name("batch_config.json")
+    if batch.exists() and batch.stat().st_mtime > started:
+        return False
+    if script.name == "start_webrunner.py":
+        for index, arg in enumerate(cmdline):
+            if arg == "--profile":
+                return index + 1 < len(cmdline) and cmdline[index + 1] == default
+            if arg.startswith("--profile="):
+                return arg.partition("=")[2] == default
+    env = proc.environ()
+    if not env:
+        return False
+    override = env.get(GENERATION_PROFILE_ENV, "").strip()
+    return not override or override == default
+
+
+def _profile_processes(*, allow_default: bool = False) -> tuple[list[int], bool]:
     try:
         import psutil
     except ImportError:
@@ -216,6 +242,8 @@ def _profile_processes() -> tuple[list[int], bool]:
                         and script == Path(__file__).resolve()):
                     continue
                 if script in targets:
+                    if allow_default and _uses_current_default(proc, script, cmdline):
+                        continue
                     pids.append(proc.info["pid"])
             except psutil.NoSuchProcess:
                 continue
@@ -247,6 +275,14 @@ def _python_module_argument(cmdline: list[str]) -> str | None:
     return None
 
 
+def _require_compatible_profile(*, allow_default: bool) -> None:
+    # 執行中的監督者可能沿用上次指定的 profile。預設值無法證明它們會用同一套。
+    pids, complete = _profile_processes(allow_default=allow_default)
+    if pids or not complete:
+        raise RuntimeError("已有專案行程在使用其他設定，或無法確認行程狀態。"
+                           "要沿用現有 bot 的生成設定請用 /run，要換設定請先全部停止。")
+
+
 def _prepare_profile(name: str, targets: list[str]) -> list[str]:
     """驗證 NAME，替這次要叫醒的每一筆工作的監督者各寫一個一次性選擇檔，回寫了哪些工作。
 
@@ -263,20 +299,11 @@ def _prepare_profile(name: str, targets: list[str]) -> list[str]:
     from axiomatic._generation_config import parse_generation_profile
     parse_generation_profile(data, GENERATION_CONFIG_FILE.parent, profile=name)
     default = data.get("active_profile")
+    _require_compatible_profile(allow_default=name == default)
     if default == name:
         _discard_selections(targets)
         print(f"生成 profile {name} 就是預設，照預設啟動。")
         return []
-    # 有行程在跑就不指定：在跑的那些用的是它們啟動時的那一套，這次叫醒會略過它們，於是
-    # 只有一部分換成 NAME（bot 與批次、平台與平台之間各用一套，bot 也收養不了那個批次）。
-    # 看不出哪一套在跑（行程的環境變數不一定讀得到，監督者的轉接殼也沒有那個值），所以
-    # 一律拒絕。先叫醒 bot、晚點才產圖的話，用 bot 的 `/run`：它 spawn 的批次繼承 bot 那一套。
-    pids, complete = _profile_processes()
-    if pids or not complete:
-        raise RuntimeError("無法指定生成 profile：本專案的 bot、批次或監督者仍在執行"
-                           "（它們沿用啟動時的生成設定），或無法確認行程狀態。"
-                           "要用已在跑的 bot 那一套開始產圖，請改用 /run；"
-                           "要換一套，先全部停止再重試。")
     for task_name in targets:
         if _schtasks("/Query", "/TN", task_name).returncode != 0:
             raise RuntimeError("要叫醒的工作尚未註冊或無法查詢，沒有指定生成設定。")
@@ -325,8 +352,7 @@ def _ask_profile() -> str | None:
         return None
     pids, complete = _profile_processes()
     if pids or not complete:
-        print("本專案的 bot、批次或監督者已在執行（或無法確認行程狀態），不顯示版本選單；"
-              "新叫醒的照預設啟動。要換版本請先全部停止。")
+        print("本專案的 bot、批次或監督者已在執行（或無法確認行程狀態），不顯示版本選單。")
         return None
     print("這次叫醒要用哪一套生成 profile？（直接按 Enter 用預設）")
     for number, name in enumerate(names, 1):
@@ -419,15 +445,17 @@ def main(argv: list[str] | None = None) -> int:
         except (EOFError, KeyboardInterrupt):
             print("\n已取消，沒有叫醒任何工作。", file=sys.stderr)
             return 1
-    if profile is not None:
-        try:
+    try:
+        if profile is not None:
             selected = _prepare_profile(profile, targets)
-        except (OSError, ValueError, RuntimeError) as error:
-            print(f"無法指定生成設定：{error}", file=sys.stderr)
-            return 1
-    else:
-        # 沒有指定 → 這次照預設。先前某次叫醒失敗留下、還沒過期的選擇不得冒出來。
-        _discard_selections(targets)
+        else:
+            if not args.presence_only:
+                _require_compatible_profile(allow_default=True)
+            # 沒有指定 → 這次照預設。先前某次叫醒失敗留下、還沒過期的選擇不得冒出來。
+            _discard_selections(targets)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"無法指定生成設定：{error}", file=sys.stderr)
+        return 1
     rc = 0
     for task_name in targets:
         result = wake(task_name)

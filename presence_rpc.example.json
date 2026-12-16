@@ -19,15 +19,45 @@
   "_mirror_note": "預設 true：bot 的遠端鏡像會略過『我們自己用 RPC 灌到你帳號上的 activity』，避免鏡像鏡到自己。設 false 則照舊把它也鏡進 bot。",
   "mirror_ignore_own_rpc": true,
 
-  "_claude_note": "這一段由偵測端讀：沒遊戲也沒音樂時，要不要把本機在跑的對話後端 CLI 當成狀態顯示、以及偵測哪些 exe。不想要就把 enabled 改成 false。",
+  "_ai_note": "這三段由偵測端讀：沒遊戲也沒音樂時，要不要把本機在跑的開發工具 CLI 當成狀態顯示、以及各自偵測哪些 exe。同時開著好幾個時只顯示順位最高的一個，順序是 codex → claude → agy。個人帳號（本機 RPC）一律優先顯示開發工具，bot 鏡像則先看遊戲和音樂。想要哪一個就把它的 enabled 改成 true。",
+  "codex": {
+    "enabled": false,
+    "process_names": ["codex.exe"]
+  },
   "claude": {
     "enabled": false,
     "process_names": ["claude.exe"]
   },
+  "agy": {
+    "enabled": false,
+    "process_names": ["agy.exe"]
+  },
 
-  "_kinds_note": "每個偵測種類怎麼顯示。name ＝最上面那行粗體字，預設 {name} ＝執行中的應用程式名（遊戲名／歌名／後端名）。name / details / state / large_text / small_text 都可以用 {name}。large_image / small_image 留空 ＝ 不顯示圖片；要圖片就填上傳到 Art Assets 的 asset key。type：0=Playing、2=Listening、3=Watching。show_timestamp=true 會顯示『已經過 MM:SS』。空字串 ＝ 該欄不顯示。",
+  "_kinds_note": "每個偵測種類怎麼顯示。name ＝最上面那行粗體字，預設 {name} ＝執行中的應用程式名（遊戲名／歌名／開發工具名）。name / details / state / large_text / small_text 都可以用 {name}。large_image / small_image 留空 ＝ 不顯示圖片；要圖片就填上傳到 Art Assets 的 asset key。type：0=Playing、2=Listening、3=Watching。show_timestamp=true 會顯示『已經過 MM:SS』。空字串 ＝ 該欄不顯示。",
   "kinds": {
+    "codex": {
+      "type": 0,
+      "name": "{name}",
+      "details": "",
+      "state": "",
+      "large_image": "",
+      "large_text": "",
+      "small_image": "",
+      "small_text": "",
+      "show_timestamp": true
+    },
     "claude": {
+      "type": 0,
+      "name": "{name}",
+      "details": "",
+      "state": "",
+      "large_image": "",
+      "large_text": "",
+      "small_image": "",
+      "small_text": "",
+      "show_timestamp": true
+    },
+    "agy": {
       "type": 0,
       "name": "{name}",
       "details": "",

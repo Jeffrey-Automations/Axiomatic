@@ -149,16 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     # 放在 `main()` 而不是模組層：import 一個啟動器不該在版本庫裡建目錄。
     _platform_runtime.ensure_state_dir(PLATFORM)
     retention_sec = log_retention_sec(load_bot_config()["log_retention_days"])
-    prune_log_by_age(BOT_LOG, max_age_sec=retention_sec)
-    trim_log(BOT_LOG, max_bytes=LOG_MAX_BYTES, keep_bytes=LOG_KEEP_BYTES)
-    try:
-        log = RetainedLog(BOT_LOG, max_age_sec=retention_sec)
-    except OSError as error:
-        # 落不了地就照舊只印主控台——監督者不能因為記錄檔而不啟動。
-        print(f"supervisor: cannot open log ({error!r}); console only",
-              file=sys.stderr)
-        log = None
-
+    log = None
     try:
         # 鎖要綁在區域變數上並活到 return，但**理由不是「被回收就會放掉」**——
         # `InstanceLock` 刻意沒有 `__del__`（本機實測；
@@ -179,6 +170,16 @@ def main(argv: list[str] | None = None) -> int:
             say(log, f"supervisor[{PLATFORM}]: 要改跑這一個的話，先結束既有的那個"
                      "再重新啟動。別的平台不受影響，它們各有自己的鎖。", err=True)
             return 1
+        prune_log_by_age(BOT_LOG, max_age_sec=retention_sec)
+        trim_log(BOT_LOG, max_bytes=LOG_MAX_BYTES, keep_bytes=LOG_KEEP_BYTES)
+        try:
+            log = RetainedLog(BOT_LOG, max_age_sec=retention_sec)
+        except OSError as error:
+            # 落不了地就照舊只印主控台——監督者不能因為記錄檔而不啟動。
+            print(f"supervisor: cannot open log ({error!r}); console only",
+                  file=sys.stderr)
+            log = None
+
         if lock.degraded:
             # 降級不是錯誤，但**一定要講出來**：拿不到互斥保護卻照常啟動是刻意的
             # 取捨（見 `acquire_single_instance_lock`），而無聲的降級等於根本沒有

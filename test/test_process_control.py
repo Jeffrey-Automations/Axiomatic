@@ -483,6 +483,7 @@ def test_force_kill_on_windows_shells_out_to_taskkill(monkeypatch):
 
 def test_force_kill_survivors_only_touches_the_living(monkeypatch):
     alive = {2}
+    monkeypatch.setattr(pc, "_still_runs_script", lambda *_: True)
     monkeypatch.setattr(pc, "_pid_alive", lambda pid: pid in alive)
     killed = []
     monkeypatch.setattr(pc, "_force_kill_pid", killed.append)
@@ -500,6 +501,7 @@ def test_signalling_a_vanished_pid_does_not_abort_the_rest(monkeypatch):
             raise OSError("gone")
         sent.append(pid)
     monkeypatch.setattr(os, "kill", kill)
+    monkeypatch.setattr(pc, "_still_runs_script", lambda *_: True)
     out = pc._signal_webrunner_pids([(1, "a"), (2, "b"), (3, "c")])
     assert sent == [1, 3]
     assert out == [(1, "a"), (3, "c")], "掛掉的那一筆不該出現在『已送出』清單裡"
@@ -528,6 +530,7 @@ def test_the_polite_signal_does_not_force(monkeypatch):
     monkeypatch.setattr(os, "name", "nt")
     seen = []
     monkeypatch.setattr(subprocess, "run", lambda args, **kw: seen.append(args))
+    monkeypatch.setattr(pc, "_still_runs_script", lambda *_: True)
     pc._signal_webrunner_pids([(9, "webrunner_je_only.py")])
     assert seen == [["taskkill", "/PID", "9", "/T"]]
     assert "/F" not in seen[0]
@@ -2443,3 +2446,14 @@ def test_the_scan_functions_declare_the_pair_they_actually_return(name):
             f"{name} 第 {node.lineno} 行回的是 `{ast.unparse(node.value)}`，"
             "不是 `(名單, 掃描是否完整)`——呼叫端拆包會當場爆掉，"
             "或更糟：剛好拆成兩個元素而靜靜地拿到錯的值")
+
+
+def test_reused_pid_of_an_unrelated_process_is_never_signalled(monkeypatch):
+    import psutil
+    import types
+    victim = types.SimpleNamespace(name=lambda: "other.exe")
+    monkeypatch.setattr(psutil, "Process", lambda _pid: victim)
+    monkeypatch.setattr(pc, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(pc, "_force_kill_pid", lambda _pid: pytest.fail("unrelated PID"))
+    assert pc._force_kill_survivors([(123, "webrunner_je_only.py")]) == []
+    assert pc.terminate_launcher_pids([123]) == 0

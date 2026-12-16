@@ -253,7 +253,7 @@ def test_main_rejects_launching_profile_before_browser_boot(monkeypatch):
     monkeypatch.setenv("WEBRUNNER_GENERATION_IDENTITY", "different")
     monkeypatch.setattr(runner, "start_driver", lambda: pytest.fail("browser must not start"))
     monkeypatch.setattr(ws, "publish_generation_identity", lambda *_a: pytest.fail("must not publish mismatched identity"))
-    assert runner.main() == ws.RC_GENERATION_BLOCKED
+    assert runner.main() == ws.RC_PROFILE_CHANGED
 
 
 def test_batch_profile_drift_stops_without_consuming(monkeypatch):
@@ -266,7 +266,7 @@ def test_batch_profile_drift_stops_without_consuming(monkeypatch):
             patch.setattr(ws, "require_current_profile", changed)
             rc = ws.run_batch(FakeBrowserPort(), "e", "p", setup_fn=lambda: True,
                               minimize_fn=lambda: None)
-        assert rc == ws.RC_GENERATION_BLOCKED
+        assert rc == ws.RC_PROFILE_CHANGED
         assert (harness.dir / "todo_prompt.md").read_text(encoding="utf-8") == "P\n"
 
 
@@ -292,3 +292,9 @@ def test_one_shot_profile_drift_is_not_a_quota_error(monkeypatch):
                 ws.serve_single_image_request(FakeBrowserPort(), {"request_id": "request1", "prompt": "P"})
     assert len(events) == 1
     assert "settings changed" in events[0]["error"]
+
+@pytest.mark.parametrize("filename", ["scheduled_run.json", "network_resume.json", "webrunner_progress.json"])
+def test_profile_recovery_paths_are_distinct_and_v5_keeps_legacy_path(filename):
+    profiles = _fixed_profiles()
+    assert profiles["v5"][0].state_name(filename) == filename
+    assert profiles["v4_5"][0].state_name(filename) != filename

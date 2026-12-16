@@ -133,7 +133,23 @@ def test_an_unreadable_pid_file_does_not_crash(sandbox, monkeypatch, raw):
     它——啟動器 2026-09-07 修掉的正是「沒接住、直接炸穿」。
     """
     rb.PID_FILE.write_bytes(raw.encode("utf-8", "surrogateescape"))
-    assert _run(monkeypatch) == 1        # 被 run_preflight 的 False 擋下來
+    assert _run(monkeypatch) == 0        # 佇列已空，正常收工
+
+
+def test_preflight_and_launcher_share_the_same_generation_profile(sandbox, monkeypatch):
+    import json
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(rb, "run_preflight", lambda **kwargs: True)
+    monkeypatch.setattr(rb, "GENERATION_PROFILE", replace(rb.GENERATION_PROFILE, name="v4_5"))
+    monkeypatch.setattr(rb, "GENERATION_MODELS", ("Original",))
+    calls = []
+    monkeypatch.setattr(rb.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or
+                        SimpleNamespace(returncode=0))
+    assert _run(monkeypatch) == 0
+    assert calls[0][-4:-1] == ["--profile", "v4_5", "--models-json"]
+    assert json.loads(calls[0][-1]) == ["Original"]
 
 
 # ---------------------------------------------------------------------------

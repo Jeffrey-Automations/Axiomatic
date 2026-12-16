@@ -1,0 +1,695 @@
+"""異常情境與回歸測試套件（長期留存於專案）。
+
+涵蓋四大高風險邊界情境：
+1. 產圖成功瞬間斷線（下載中斷、跨重啟續跑、重複圖回退、單圖交接競爭）；
+2. 寫入進度時程序崩潰（原子寫入失敗保留舊檔、毀損檢查點降級、路徑遍歷防線、續跑計數與相鄰同題組）；
+3. 執行途中修改佇列（動態新增／取代、途中縮增與 `is_last`、`end` 標記、單次 char2 與 `skip`、fallback 填欄失敗）；
+4. 多個 Bot 實例與跨行程併發操作（單一實例鎖互斥與降級、暫停與解除暫停競爭）。
+
+"""
+from __future__ import annotations
+
+import errno
+import json
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "axiomatic"))
+
+import _queue_consume as qc  # noqa: E402
+import _run_progress as rp  # noqa: E402
+import _supervisor as sup  # noqa: E402
+import _webrunner_shared as ws  # noqa: E402
+from test_webrunner_shared import FakeBrowserPort, _RunBatchHarness  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# 情境一：產圖成功瞬間斷線
+# ---------------------------------------------------------------------------
+
+def test_disconnect_during_download_aborts_without_incrementing_saved(tmp_path, monkeypatch):
+    """產圖已產出新圖 URL，但下載瞬間瀏覽器斷線 → 不得累加 saved、不得偽造存檔。"""
+    prog_file = tmp_path / "webrunner_progress.json"
+    out_dir = tmp_path / "output" / "Amiya"
+    monkeypatch.setattr(rp, "PROGRESS_FILE", prog_file)
+    monkeypatch.setattr(ws, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(ws, "WEBRUNNER_PAUSE_FILE", tmp_path / "webrunner.pause")
+    monkeypatch.setattr(ws, "emit_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "snap", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "get_main_image_src", lambda _p: None)
+    monkeypatch.setattr(ws, "generate_one_image", lambda *_a, **_k: "blob:img-1")
+    monkeypatch.setattr(ws, "download_image_with_retry", lambda *_a, **_k: False)
+
+    def _browser_gone(_port, _where):
+        raise RuntimeError("browser disconnected right after generation")
+
+    monkeypatch.setattr(ws, "_abort_if_browser_gone", _browser_gone)
+    rp.write_progress("P1", "Amiya", "", "", "Amiya", 5)
+
+    cfg = {
+        "images_per_character": 5,
+        "inter_image_delay_sec": (0.0, 0.0),
+        "generate_max_retries": 1,
+        "generate_retry_delay_sec": (0.0, 0.0),
+        "download_max_retries": 1,
+        "consecutive_fail_abort": 3,
+    }
+    with pytest.raises(RuntimeError, match="disconnected"):
+        ws.generate_loop(FakeBrowserPort(), "Amiya", cfg, 0.0, out_dir=out_dir)
+
+    assert rp.read_progress()["saved"] == 0
+    assert list(out_dir.glob("*.png")) == []
+
+
+def test_disconnect_mid_character_preserves_saved_and_resumes_at_next_index(
+    tmp_path, monkeypatch
+):
+    """存下 2/5 張後在第 3 張斷線，重啟續跑應留在同資料夾並從 #0003 補齊其餘 3 張。"""
+    prog_file = tmp_path / "webrunner_progress.json"
+    out_dir = tmp_path / "output" / "Amiya"
+    monkeypatch.setattr(rp, "PROGRESS_FILE", prog_file)
+    monkeypatch.setattr(ws, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(ws, "WEBRUNNER_PAUSE_FILE", tmp_path / "webrunner.pause")
+    monkeypatch.setattr(ws, "emit_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "snap", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "check_dom_request", lambda _p: None)
+    monkeypatch.setattr(ws, "check_single_image_request", lambda _p: False)
+    monkeypatch.setattr(ws, "get_main_image_src", lambda _p: None)
+    monkeypatch.setattr(ws.time, "sleep", lambda _s: None)
+
+    counter = {"n": 0, "fail_at": 3}
+
+    def _gen(*_a, **_k):
+        counter["n"] += 1
+        if counter["n"] == counter["fail_at"]:
+            raise RuntimeError("transport lost on image 3")
+        return f"blob:img-{counter['n']}"
+
+    def _dl(_port, src, save_path: Path, **_k):
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_bytes(rp.PNG_SIGNATURE + src.encode() + rp.PNG_END)
+        return True
+
+    monkeypatch.setattr(ws, "generate_one_image", _gen)
+    monkeypatch.setattr(ws, "download_image_with_retry", _dl)
+    rp.write_progress("P1", "Amiya", "", "", "Amiya", 5)
+
+    cfg = {
+        "images_per_character": 5,
+        "inter_image_delay_sec": (0.0, 0.0),
+        "generate_max_retries": 1,
+        "generate_retry_delay_sec": (0.0, 0.0),
+        "download_max_retries": 1,
+        "consecutive_fail_abort": 3,
+    }
+    with pytest.raises(RuntimeError, match="transport lost"):
+        ws.generate_loop(FakeBrowserPort(), "Amiya", cfg, 0.0, out_dir=out_dir)
+
+    existing, next_idx = rp.folder_image_stats(out_dir)
+    assert existing == 2 and next_idx == 3
+    assert rp.read_progress()["saved"] == 2
+
+    # 第二輪續跑：不再斷線，只應補產 3 張（#0003..#0005）
+    counter["fail_at"] = 999
+    total = ws.generate_loop(
+        FakeBrowserPort(), "Amiya", cfg, 0.0, out_dir=out_dir, resume_count=existing
+    )
+    assert total == 5
+    pngs = sorted(p.name for p in out_dir.glob("*.png"))
+    assert len(pngs) == 5
+    assert any("_0003_" in name for name in pngs)
+    assert any("_0005_" in name for name in pngs)
+
+
+def test_duplicate_image_from_site_is_unlinked_and_rolls_back_saved(tmp_path, monkeypatch):
+    """站方用新 blob URL 回傳與前張逐 byte 相同的舊圖 → 應刪檔並把 saved 退回。"""
+    prog_file = tmp_path / "webrunner_progress.json"
+    out_dir = tmp_path / "output" / "Amiya"
+    monkeypatch.setattr(rp, "PROGRESS_FILE", prog_file)
+    monkeypatch.setattr(ws, "OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(ws, "WEBRUNNER_PAUSE_FILE", tmp_path / "webrunner.pause")
+    monkeypatch.setattr(ws, "emit_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "snap", lambda *_a, **_k: None)
+    monkeypatch.setattr(ws, "check_dom_request", lambda _p: None)
+    monkeypatch.setattr(ws, "check_single_image_request", lambda _p: False)
+    monkeypatch.setattr(ws, "get_main_image_src", lambda _p: None)
+    monkeypatch.setattr(ws.time, "sleep", lambda _s: None)
+
+    srcs = iter(["blob:a", "blob:b"])
+    monkeypatch.setattr(ws, "generate_one_image", lambda *_a, **_k: next(srcs))
+
+    def _dl(_port, _src, save_path: Path, **_k):
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_bytes(b"IDENTICAL-PNG-BYTES")
+        return True
+
+    monkeypatch.setattr(ws, "download_image_with_retry", _dl)
+    rp.write_progress("P1", "Amiya", "", "", "Amiya", 2)
+
+    cfg = {
+        "images_per_character": 2,
+        "inter_image_delay_sec": (0.0, 0.0),
+        "generate_max_retries": 1,
+        "generate_retry_delay_sec": (0.0, 0.0),
+        "download_max_retries": 1,
+        "consecutive_fail_abort": 3,
+    }
+    saved = ws.generate_loop(FakeBrowserPort(), "Amiya", cfg, 0.0, out_dir=out_dir)
+    assert saved == 1
+    assert len(list(out_dir.glob("*.png"))) == 1
+    assert rp.read_progress()["saved"] == 1
+
+
+def test_single_image_handoff_must_not_delete_next_pumped_request(tmp_path, monkeypatch):
+    """R1 完成送出事件後，Bot 立即 pump 下一筆 R2 到磁碟；WebRunner 收尾不得把 R2 刪掉。"""
+    req_file = tmp_path / "single_image_request.json"
+    monkeypatch.setattr(ws, "SINGLE_IMAGE_REQUEST_FILE", req_file)
+    req_file.write_text(json.dumps({"request_id": "R1", "prompt": "p1"}), encoding="utf-8")
+
+    def _fake_serve(_port, req, in_band=False):
+        assert req["request_id"] == "R1"
+        # 模擬 serve 內先發 single_image_done，Bot 收到後立即寫入 R2
+        req_file.write_text(json.dumps({"request_id": "R2", "prompt": "p2"}), encoding="utf-8")
+
+    monkeypatch.setattr(ws, "serve_single_image_request", _fake_serve)
+    assert ws.check_single_image_request(FakeBrowserPort(), in_band=False) is True
+    assert req_file.exists(), "剛寫入的下一筆請求 R2 被 R1 的 finally 無條件刪除了"
+    assert json.loads(req_file.read_text(encoding="utf-8"))["request_id"] == "R2"
+
+
+# ---------------------------------------------------------------------------
+# 情境二：寫入進度時程序崩潰
+# ---------------------------------------------------------------------------
+
+def test_crash_during_progress_replace_preserves_previous_checkpoint_and_cleans_tmp(
+    tmp_path, monkeypatch
+):
+    """`update_saved` 在 `os.replace` 階段失敗時，舊檢查點必須完好且不得殘留 .tmp。"""
+    prog_file = tmp_path / "webrunner_progress.json"
+    monkeypatch.setattr(rp, "PROGRESS_FILE", prog_file)
+    rp.write_progress("P1", "Amiya", "", "", "Amiya", 10)
+    rp.update_saved(5)
+    assert rp.read_progress()["saved"] == 5
+
+    monkeypatch.setattr(rp.os, "replace", lambda _a, _b: (_ for _ in ()).throw(OSError("crash")))
+    rp.update_saved(6)
+
+    assert rp.read_progress()["saved"] == 5
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b'{"folder": "Amiya"', b"\xff\xfe\xfd", b"[1, 2, 3]", b"null"],
+)
+def test_truncated_or_corrupt_progress_file_degrades_to_none_without_crashing(
+    tmp_path, monkeypatch, raw
+):
+    """半寫入、空檔、非 UTF-8 或非 dict 的進度檔必須安全降級為 None，絕不拋例外。"""
+    prog_file = tmp_path / "webrunner_progress.json"
+    monkeypatch.setattr(rp, "PROGRESS_FILE", prog_file)
+    prog_file.write_bytes(raw)
+    assert rp.read_progress() is None
+
+
+@pytest.mark.parametrize(
+    "bad_folder",
+    [None, 123, "", "   ", ".", "..", "../escape", "sub/dir", r"sub\dir", "C:\\temp"],
+)
+def test_resume_folder_rejects_traversal_and_malformed_values(tmp_path, bad_folder):
+    """受損或帶路徑遍歷的 folder 欄位必須一律退回 None。"""
+    assert rp.resume_folder({"folder": bad_folder}, tmp_path) is None
+
+
+def test_resume_must_not_reset_checkpoint_saved_to_zero():
+    """已有 3 張圖的續跑，在存下第 4 張前崩潰時，檢查點的 saved 不該被歸零成 0。"""
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.patch("WEBRUNNER_PAUSE_FILE", h.dir / "webrunner.pause")
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["Amiya"])
+        h.cfg_over["images_per_character"] = 10
+        out_dir = h.dir / "output" / "Amiya"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 4):
+            (out_dir / f"Amiya_{idx:04d}_20261216_120000.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
+        rp.write_progress("P1", "Amiya", "", "", "Amiya", 10,
+                          generation=ws.GENERATION_IDENTITY)
+        rp.update_saved(3)
+
+        def _crash_immediately(*_a, **_k):
+            raise RuntimeError("crash before image 4")
+
+        h.patch("generate_loop", _crash_immediately)
+        with pytest.raises(RuntimeError, match="crash before image 4"):
+            ws.run_batch(FakeBrowserPort(), "e", "p",
+                         setup_fn=lambda: True, minimize_fn=lambda: None)
+
+        assert rp.read_progress()["saved"] == 3
+
+
+def test_stale_checkpoint_after_pop_must_not_skip_adjacent_identical_pair(monkeypatch):
+    """相鄰兩組同提示詞：第 1 組已 pop 但 clear_progress 失敗時，第 2 組不該被 0 張跳過。"""
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.patch("WEBRUNNER_PAUSE_FILE", h.dir / "webrunner.pause")
+        h.write_queue("todo_prompt.md", ["P1", "P1"])
+        h.write_queue("todo_character1.md", ["Amiya", "Amiya"])
+        h.cfg_over["images_per_character"] = 2
+        h.cfg_over["restart_chrome_every_n_characters"] = 1
+        generated = []
+
+        def _fake_gen(port, name, cfg, batch_start, out_dir=None, resume_count=0, **_k):
+            target = cfg["images_per_character"]
+            new_imgs = max(0, target - resume_count)
+            generated.append((out_dir.name, resume_count, new_imgs))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for idx in range(resume_count + 1, target + 1):
+                (out_dir / f"{name}_{idx:04d}_20261216_120000.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
+            return target
+
+        h.patch("generate_loop", _fake_gen)
+        # 模擬第 1 組 pop 後 clear_progress 遇 Windows 鎖檔失敗，接著重啟
+        monkeypatch.setattr(rp, "clear_progress", lambda: None)
+
+        def _crash_on_restart(*_a, **_k):
+            raise RuntimeError("crash right after pop")
+
+        port = FakeBrowserPort()
+        port.restart = _crash_on_restart
+        with pytest.raises(RuntimeError, match="crash right after pop"):
+            ws.run_batch(port, "e", "p", setup_fn=lambda: True, minimize_fn=lambda: None)
+
+        # 第 1 組已 pop 剩第 2 組；重新開跑應為第 2 組實際產出 2 張新圖，而非 resume_count=2 直接 pop
+        generated.clear()
+        port2 = FakeBrowserPort()
+        port2.restart = lambda *_a: None
+        rc = ws.run_batch(port2, "e", "p", setup_fn=lambda: True, minimize_fn=lambda: None)
+        assert rc == 0
+        assert generated and generated[0][2] == 2
+
+
+# ---------------------------------------------------------------------------
+# 情境三：執行途中修改佇列
+# ---------------------------------------------------------------------------
+
+def test_mid_run_append_is_picked_up_and_backed_up():
+    """產圖途中由外部追加新角色，應在同一輪被撿起執行且 .backup/ 留下備份。"""
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.patch("WEBRUNNER_PAUSE_FILE", h.dir / "webrunner.pause")
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["Amiya"])
+        ran = []
+
+        def _gen(port, name, cfg, batch_start, out_dir=None, **_k):
+            ran.append(name)
+            if len(ran) == 1:
+                h.write_queue("todo_prompt.md", ["P1", "P2"])
+                h.write_queue("todo_character1.md", ["Amiya", "Kaltsit"])
+            return cfg["images_per_character"]
+
+        h.patch("generate_loop", _gen)
+        rc = ws.run_batch(FakeBrowserPort(), "e", "p",
+                          setup_fn=lambda: True, minimize_fn=lambda: None)
+        assert rc == 0
+        assert ran == ["Amiya", "Kaltsit"]
+        assert list((h.dir / ".backup").glob("*.bak"))
+
+
+def test_mid_run_front_replacement_prevents_popping_new_front():
+    """產圖途中把前端條目改成新角色時，front-match 守衛不得誤刪新條目。"""
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.patch("WEBRUNNER_PAUSE_FILE", h.dir / "webrunner.pause")
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["Amiya"])
+        ran = []
+
+        def _gen(port, name, cfg, batch_start, out_dir=None, **_k):
+            ran.append(name)
+            if len(ran) == 1:
+                h.write_queue("todo_character1.md", ["Exusiai"])
+            return cfg["images_per_character"]
+
+        h.patch("generate_loop", _gen)
+        rc = ws.run_batch(FakeBrowserPort(), "e", "p",
+                          setup_fn=lambda: True, minimize_fn=lambda: None)
+        assert rc == 0
+        assert ran == ["Amiya", "Exusiai"]
+        assert h.read_lines("todo_character1.md") == []
+
+
+def test_mid_run_shrink_to_single_entry_must_not_regenerate_completed_char():
+    """開跑為 [a, b]，產 a 途中刪掉 b；a 完成後必須被 pop，不得當輪立刻重產第二次 a。"""
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.patch("WEBRUNNER_PAUSE_FILE", h.dir / "webrunner.pause")
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["Amiya", "Kaltsit"])
+        ran = []
+
+        def _gen(port, name, cfg, batch_start, out_dir=None, **_k):
+            ran.append(name)
+            if len(ran) == 1:
+                h.write_queue("todo_character1.md", ["Amiya"])
+            return cfg["images_per_character"]
+
+        h.patch("generate_loop", _gen)
+        rc = ws.run_batch(FakeBrowserPort(), "e", "p",
+                          setup_fn=lambda: True, minimize_fn=lambda: None)
+        assert rc == 0
+        assert ran == ["Amiya"]
+
+
+def test_mid_run_append_on_single_pair_must_retain_padded_prompt():
+    """開跑為 [P1] + [Amiya]，產圖途中追加 Kaltsit；P1 應保留給 Kaltsit 而非被提前 pop。"""
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.patch("WEBRUNNER_PAUSE_FILE", h.dir / "webrunner.pause")
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["Amiya"])
+        (h.dir / "prompt.md").write_text("FALLBACK_PROMPT\n", encoding="utf-8")
+        seen_prompts = []
+
+        def _gen(port, name, cfg, batch_start, out_dir=None, refill=None, **_k):
+            seen_prompts.append((name, refill[0] if refill else None))
+            if len(seen_prompts) == 1:
+                h.write_queue("todo_character1.md", ["Amiya", "Kaltsit"])
+            return cfg["images_per_character"]
+
+        h.patch("generate_loop", _gen)
+        rc = ws.run_batch(FakeBrowserPort(), "e", "p",
+                          setup_fn=lambda: True, minimize_fn=lambda: None)
+        assert rc == 0
+        assert seen_prompts == [("Amiya", "P1"), ("Kaltsit", "P1")]
+
+
+def test_end_sentinel_after_equal_length_queue_must_pop_last_character():
+    """todo_prompt=[P1, P2, end] 配 todo_character1=[a, b]：跑完 P2+b 後，b 必須已被 pop。"""
+    batches, (rem_p, rem_1, _rem_2, _rem_u), stopped = qc.simulate(
+        ["P1", "P2", "end"], ["a", "b"], [], []
+    )
+    assert stopped is True
+    assert [(b[0], b[1]) for b in batches] == [("P1", "a"), ("P2", "b")]
+    assert rem_p == []
+    assert rem_1 == []
+
+
+def test_short_char2_with_skip_must_not_pair_or_steal_failed_entry():
+    """Pair 0 (a + x) 失敗保留後，Pair 1 (b) 不得繼承 x，更不得把 x 從 index 0 偷 pop。"""
+    batches, (_rem_p, rem_1, rem_2, _rem_u), _stopped = qc.simulate(
+        ["P1", "P2"], ["a", "b"], ["x"], [], fail_set={0}
+    )
+    assert batches[1][2] == ""
+    assert rem_1 == ["a"]
+    assert rem_2 == ["x"]
+
+
+def test_fallback_only_fill_failure_must_not_infinite_loop():
+    """真實佇列全空、僅有 fallback 且 skip >= 1 時，decide() 應回 ACTION_BREAK 而非永遠重試。"""
+    dec = qc.decide(
+        [], [], [], [],
+        ["FB_PROMPT"], ["FB_C1"], [], [],
+        True, True, False, False,
+        skip=1, produced=0,
+    )
+    assert dec.action == qc.ACTION_BREAK
+
+
+# ---------------------------------------------------------------------------
+# 情境四：多個 Bot 實例與跨行程併發操作
+# ---------------------------------------------------------------------------
+
+def test_single_instance_lock_blocks_concurrent_holder_and_releases(tmp_path):
+    """同一鎖檔在持有期間必須擋下第二個實例，釋放後才允許新實例取得。"""
+    lock_file = tmp_path / ".discord_bot.lock"
+    first = sup.acquire_single_instance_lock(lock_file)
+    assert first is not None and not first.degraded
+    try:
+        second = sup.acquire_single_instance_lock(lock_file)
+        assert second is None
+    finally:
+        first.release()
+
+    third = sup.acquire_single_instance_lock(lock_file)
+    assert third is not None and not third.degraded
+    third.release()
+
+
+def test_single_instance_lock_degrades_gracefully_on_non_contention_oserror(
+    tmp_path, monkeypatch
+):
+    """鎖呼叫本身因檔案系統不支援而失敗（非競爭 errno）應回傳 degraded=True，不得誤判為重複實例。"""
+    lock_file = tmp_path / ".discord_bot.lock"
+    err = OSError(errno.ENOLCK, "locks unsupported")
+    if sup.os.name == "nt":
+        import msvcrt
+        monkeypatch.setattr(msvcrt, "locking", lambda *_a: (_ for _ in ()).throw(err))
+    else:
+        import fcntl
+        monkeypatch.setattr(fcntl, "flock", lambda *_a: (_ for _ in ()).throw(err))
+    lock = sup.acquire_single_instance_lock(lock_file)
+    assert lock is not None and lock.degraded is True
+    lock.release()
+
+
+def test_pause_after_current_must_not_resurrect_after_concurrent_resume(
+    tmp_path, monkeypatch
+):
+    """WebRunner 剛讀出 after_current、Bot 同時執行 resume 刪檔時，不得把暫停檔寫回磁碟。"""
+    pause_file = tmp_path / "webrunner.pause"
+    pause_file.write_text(json.dumps({"mode": "after_current"}), encoding="utf-8")
+    monkeypatch.setattr(ws, "WEBRUNNER_PAUSE_FILE", pause_file)
+    monkeypatch.setattr(ws, "emit_event", lambda *_a, **_k: None)
+
+    from types import SimpleNamespace
+
+    real_atomic = rp.atomic_write_text
+    ready = threading.Event()
+    resumed = threading.Event()
+    blocked = []
+
+    def _resume():
+        try:
+            with ws.file_lock(pause_file, timeout=0.05):
+                pause_file.unlink(missing_ok=True)
+        except TimeoutError:
+            blocked.append(True)
+        ready.set()
+        with ws.file_lock(pause_file):
+            pause_file.unlink(missing_ok=True)
+        resumed.set()
+
+    bot = threading.Thread(target=_resume)
+
+    def _race_write(path: Path, text: str) -> bool:
+        bot.start()
+        assert ready.wait(2)
+        return real_atomic(path, text)
+
+    monkeypatch.setattr(rp, "atomic_write_text", _race_write)
+
+    def _bounded_sleep(_s):
+        assert resumed.wait(2)
+        assert not pause_file.exists()
+
+    monkeypatch.setattr(ws, "time", SimpleNamespace(sleep=_bounded_sleep))
+    ws.wait_if_paused("pair boundary")
+    bot.join(timeout=2)
+    assert blocked and not pause_file.exists()
+
+def _batch():
+    return ws.run_batch(FakeBrowserPort(), "e", "p", setup_fn=lambda: True, minimize_fn=lambda: None)
+
+
+def test_interrupted_pop_finishes_only_missing_writes_before_generation():
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P1", "P2"])
+        h.write_queue("todo_character1.md", ["a", "b"])
+        write = ws.write_todo_characters
+
+        def _crash(path, rows):
+            if path == ws.TODO_FILE_1:
+                raise OSError("interrupted pop")
+            write(path, rows)
+
+        h.patch("write_todo_characters", _crash)
+        with pytest.raises(OSError, match="interrupted pop"):
+            _batch()
+        assert h.read_lines("todo_prompt.md") == ["P2"]
+        assert h.read_lines("todo_character1.md") == ["a", "b"]
+        h.patch("write_todo_characters", write)
+        assert _batch() == 0
+        assert [call["name"] for call in h.gen_calls] == ["a", "b"]
+        assert not h.read_lines("todo_character1.md")
+        assert not h.read_lines("todo_prompt.md")
+        assert rp.read_progress() is None
+
+
+def test_two_partial_rows_resume_in_original_folders_after_cursor_shift():
+    with _RunBatchHarness() as h:
+        h.cfg_over["images_per_character"] = 3
+        h.write_queue("todo_prompt.md", ["P1", "P2"])
+        h.write_queue("todo_character1.md", ["a", "b"])
+        folders = {}
+
+        def _partial(port, name, cfg, start, out_dir, **kwargs):
+            folders[name] = out_dir
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "1.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
+            rp.update_saved(1)
+            if name == "b":
+                raise RuntimeError("interrupted while generating b")
+            return 1
+
+        original = ws.generate_loop
+        h.patch("generate_loop", _partial)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _batch()
+        h.patch("generate_loop", original)
+        assert _batch() == 0
+        assert [(call["out_dir"], call["resume_count"]) for call in h.gen_calls] == [
+            (folders["a"], 1), (folders["b"], 1)]
+        assert rp.read_progress() is None
+
+
+def test_zero_save_retains_end_for_the_next_attempt():
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P1", "end", "P3"])
+        h.gen_saved = 0
+        assert _batch() == ws.RC_ZERO_PROGRESS
+        assert h.read_lines("todo_prompt.md") == ["P1", "end", "P3"]
+        assert not h.events_of("todo_done")
+
+
+def test_exhausted_first_pair_is_zero_progress():
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P1"])
+
+        def _fail(*args, **kwargs):
+            raise ws.ConsecutiveFailures("exhausted")
+
+        h.patch("generate_loop", _fail)
+        assert _batch() == ws.RC_ZERO_PROGRESS
+        assert h.events_of("critical_error")
+        assert h.read_lines("todo_prompt.md") == ["P1"]
+
+
+def test_incomplete_png_does_not_count_but_its_index_stays_reserved(tmp_path):
+    (tmp_path / "a_0002_20260101_000001.png").write_bytes(b"")
+    (tmp_path / "a_0003_20260101_000001.png").write_bytes(rp.PNG_SIGNATURE)
+    (tmp_path / "a_0004_20260101_000001.png").write_bytes(b"bad")
+    assert rp.folder_image_stats(tmp_path) == (0, 5)
+
+
+def test_pair_in_character_name_does_not_consume_pause_count(tmp_path, monkeypatch):
+    marker = tmp_path / "webrunner.pause"
+    monkeypatch.setattr(ws, "WEBRUNNER_PAUSE_FILE", marker)
+    marker.write_text(json.dumps({"mode": "after_pairs", "remaining": 2}), encoding="utf-8")
+    ws.wait_if_paused("repair image")
+    assert json.loads(marker.read_text(encoding="utf-8"))["remaining"] == 2
+
+def test_partial_pop_conflict_preserves_external_edits_and_journal():
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P1", "P2"])
+        h.write_queue("todo_character1.md", ["a", "b"])
+        write = ws.write_todo_characters
+
+        def _crash(path, rows):
+            if path == ws.TODO_FILE_1:
+                raise OSError("interrupted pop")
+            write(path, rows)
+
+        h.patch("write_todo_characters", _crash)
+        with pytest.raises(OSError, match="interrupted pop"):
+            _batch()
+        h.patch("write_todo_characters", write)
+        original_identity = ws.GENERATION_IDENTITY
+        h.patch("GENERATION_IDENTITY", "different-profile")
+        assert _batch() == ws.RC_PROFILE_CHANGED
+        assert h.read_lines("todo_character1.md") == ["a", "b"]
+        h.patch("GENERATION_IDENTITY", original_identity)
+        h.write_queue("todo_character1.md", ["edited", "b"])
+        assert _batch() == ws.RC_PROFILE_CHANGED
+        assert h.read_lines("todo_character1.md") == ["edited", "b"]
+        assert "committing" in rp.read_progress()
+        assert not h.events_of("generation_blocked")
+
+
+def test_resume_does_not_spend_an_extra_pair_from_pause_countdown():
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["a"])
+        h.cfg_over["images_per_character"] = 3
+        folder = h.dir / "output" / "a"
+        folder.mkdir(parents=True)
+        (folder / "1.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
+        rp.write_progress("P1", "a", "", "", "a", 3, saved=1, generation=ws.GENERATION_IDENTITY)
+        marker = h.dir / "webrunner.pause"
+        h.patch("WEBRUNNER_PAUSE_FILE", marker)
+        marker.write_text(json.dumps({"mode": "after_pairs", "remaining": 3}), encoding="utf-8")
+
+        def _generate(*args, **kwargs):
+            assert kwargs["resume_count"] == 1
+            assert json.loads(marker.read_text(encoding="utf-8"))["remaining"] == 3
+            return 3
+
+        h.patch("generate_loop", _generate)
+        assert _batch() == 0
+        assert json.loads(marker.read_text(encoding="utf-8"))["remaining"] == 2
+
+
+def test_crash_after_partial_save_is_not_a_zero_progress_exit():
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P1", "P2"])
+        h.write_queue("todo_character1.md", ["a", "b"])
+
+        def _crash(port, name, cfg, start, out_dir, **kwargs):
+            if name == "a":
+                return 0
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "1.png").write_bytes(rp.PNG_SIGNATURE + rp.PNG_END)
+            raise RuntimeError("crash after save")
+
+        h.patch("generate_loop", _crash)
+        with pytest.raises(RuntimeError, match="crash after save"):
+            _batch()
+
+
+def test_short_char2_uses_default_after_retained_row():
+    batches, queues, _ = qc.simulate(
+        ["P1", "P2"], ["a", "b"], ["x"], [], fb_2_text="fallback", fail_set={0})
+    assert [row[2] for row in batches] == ["x", "fallback"]
+    assert queues[2] == ["x"]
+
+
+def test_prepend_during_generation_keeps_pending_pop_across_restart():
+    with _RunBatchHarness() as h:
+        h.patch("PROJECT_ROOT", h.dir)
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["a"])
+        ran = []
+
+        def generate(port, name, cfg, *args, **kwargs):
+            ran.append(name)
+            if len(ran) == 1:
+                h.write_queue("todo_prompt.md", ["P0", "P1"])
+                h.write_queue("todo_character1.md", ["z", "a"])
+            return cfg["images_per_character"]
+
+        h.patch("generate_loop", generate)
+        for _ in range(2):
+            assert _batch() == ws.RC_PROFILE_CHANGED
+            assert h.read_lines("todo_prompt.md") == ["P0", "P1"]
+            assert h.read_lines("todo_character1.md") == ["z", "a"]
+            assert "committing" in rp.read_progress()
+        h.write_queue("todo_prompt.md", ["P1"])
+        h.write_queue("todo_character1.md", ["a"])
+        assert _batch() == 0
+        assert h.read_lines("todo_prompt.md") == []
+        assert h.read_lines("todo_character1.md") == []
+        assert ran == ["a"]

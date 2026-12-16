@@ -40,7 +40,6 @@ invariants are all maintained here in the backend invocations.
 from __future__ import annotations
 
 import asyncio
-from _process_job import create_subprocess_exec as _spawn_backend
 import email.utils
 import hashlib
 import json as _json
@@ -51,6 +50,9 @@ import shutil as _shutil
 import sys
 import time
 from pathlib import Path
+
+from _shared_files import atomic_text, replace_retry
+from _process_job import create_subprocess_exec as _spawn_backend, send_stdin
 
 # Optional dependency: the API backend talks to the Anthropic SDK. Guarded so a
 # fresh clone without `anthropic` still imports — the api path degrades to a
@@ -374,11 +376,8 @@ def dorossi_save_model_catalog(catalog: dict) -> bool:
     message at all.
     """
     try:
-        tmp = DOROSSI_MODEL_CATALOG_FILE.with_name(
-            DOROSSI_MODEL_CATALOG_FILE.name + ".tmp")
-        tmp.write_text(_json.dumps(catalog, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
-        os.replace(tmp, DOROSSI_MODEL_CATALOG_FILE)
+        atomic_text(DOROSSI_MODEL_CATALOG_FILE,
+                    _json.dumps(catalog, ensure_ascii=False, indent=2))
         return True
     except Exception as exc:  # pylint: disable=broad-except
         print(f"[dorossi] model catalog save failed: {exc!r}", file=sys.stderr)
@@ -3173,7 +3172,7 @@ def _dorossi_load_state() -> dict:
         print(f"[dorossi] session file corrupt, quarantining: {exc!r}",
               file=sys.stderr)
         try:
-            os.replace(DOROSSI_SESSION_FILE,
+            replace_retry(DOROSSI_SESSION_FILE,
                        DOROSSI_SESSION_FILE.with_name(
                            DOROSSI_SESSION_FILE.name + ".bad"))
         except Exception as exc2:  # pylint: disable=broad-except
@@ -3186,9 +3185,7 @@ def _dorossi_load_state() -> dict:
 def _dorossi_save_state(state: dict) -> None:
     """Persist the session store atomically (temp + os.replace)."""
     try:
-        tmp = DOROSSI_SESSION_FILE.with_name(DOROSSI_SESSION_FILE.name + ".tmp")
-        tmp.write_text(_json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, DOROSSI_SESSION_FILE)
+        atomic_text(DOROSSI_SESSION_FILE, _json.dumps(state, ensure_ascii=False))
     except Exception as exc:  # pylint: disable=broad-except
         print(f"[dorossi] session save failed: {exc!r}", file=sys.stderr)
 
@@ -4429,7 +4426,6 @@ def _dorossi_trim_usage_file() -> None:
     """Keep DOROSSI_USAGE_FILE bounded: once it grows past _DOROSSI_USAGE_TRIM_AT
     lines, atomically rewrite it to the last _DOROSSI_USAGE_MAX_LINES (hysteresis
     avoids rewriting on every append once near the cap). Never raises."""
-    tmp = DOROSSI_USAGE_FILE.with_name(DOROSSI_USAGE_FILE.name + ".tmp")
     try:
         if not DOROSSI_USAGE_FILE.exists():
             return
@@ -4438,21 +4434,9 @@ def _dorossi_trim_usage_file() -> None:
         if len(lines) <= _DOROSSI_USAGE_TRIM_AT:
             return
         keep = lines[-_DOROSSI_USAGE_MAX_LINES:]
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.writelines(keep)
-        os.replace(tmp, DOROSSI_USAGE_FILE)
+        atomic_text(DOROSSI_USAGE_FILE, "".join(keep))
     except Exception as exc:  # pylint: disable=broad-except
         print(f"[dorossi] usage trim failed: {exc!r}", file=sys.stderr)
-        # `os.replace` moves the temp away **only when it succeeds**. This function's
-        # contract is never to raise outward, so it does not re-raise, but it must
-        # not leave half the data in the repo root either: left there, the next trim
-        # would simply overwrite it (harmless), but it would keep lying around
-        # looking like real data, and it is exactly the kind of "repo-root runtime
-        # artefact" `test_gitignore_coverage.py` watches for.
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _dorossi_record_usage(info: dict) -> None:
@@ -5634,6 +5618,7 @@ async def _dorossi_probe_gemini_models(exe: str, cwd: str,
         except ProcessLookupError:
             pass
         await _dorossi_reap_proc(proc)
+        await _dorossi_close_probe_streams(proc)
 
 
 def dorossi_model_catalog_due(interval_hours: float,
@@ -6001,13 +5986,8 @@ async def _dorossi_via_codex(
         *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, cwd=effective_cwd,
         limit=16 * 1024 * 1024)
-    # Callbacks / stdin are always wrapped (in line with _dorossi_via_claude_code):
-    # these are all "auxiliary actions", and their failure must never take the whole
-    # round down. In particular, when abort_check hits, the process is killed first
-    # and the stdin write right after is bound to BrokenPipe -- if not swallowed,
-    # the exception would escape "outside" the try/finally below, stderr_task would
-    # become an orphaned task nobody awaits, and the caller would get an untyped
-    # exception (the abort path should go kill -> EOF -> rc!=0).
+    # When abort_check kills the child first, stdin may already be closed; the
+    # stream and the exit code decide how this round ended.
     if on_proc is not None:
         try:
             on_proc(proc)
@@ -6022,12 +6002,8 @@ async def _dorossi_via_codex(
         except Exception:  # pylint: disable=broad-except  # nosec B110
             pass
     stderr_task = asyncio.create_task(_read_stream_all(proc.stderr))
-    try:
-        proc.stdin.write(wire_prompt.encode("utf-8"))
-        await proc.stdin.drain()
-        proc.stdin.close()
-    except Exception:  # pylint: disable=broad-except
-        pass
+    input_task = asyncio.create_task(
+        send_stdin(proc.stdin, wire_prompt.encode("utf-8"), "codex"))
     state = _CodexStreamState(session_id)
     clock = _DorossiWatchClock()        # minus host sleep time (see `_dorossi_readline_watched`)
     deadline = clock.now() + _dorossi_cc_hard_limit_sec()
@@ -6083,6 +6059,8 @@ async def _dorossi_via_codex(
             except Exception:  # pylint: disable=broad-except  # nosec B110
                 pass
         await _dorossi_reap_proc(proc)
+        input_task.cancel()
+        await asyncio.gather(input_task, return_exceptions=True)
         err_text = await _dorossi_drain_stderr(stderr_task)
     _codex_stream_verdict(state, rc, err_text, session_id)
     return state.answer, state.thread_id, {
@@ -7162,12 +7140,8 @@ async def _dorossi_via_claude_code(
         except Exception:  # pylint: disable=broad-except  # nosec B110
             pass
     # Send the prompt, then close stdin so the CLI starts answering.
-    try:
-        proc.stdin.write(prompt.encode("utf-8"))
-        await proc.stdin.drain()
-        proc.stdin.close()
-    except Exception:  # pylint: disable=broad-except
-        pass
+    input_task = asyncio.create_task(
+        send_stdin(proc.stdin, prompt.encode("utf-8"), "claude"))
     # Drain stderr concurrently so a full stderr pipe can't deadlock the child.
     # **May only be reaped by the `finally` below, through `_dorossi_drain_stderr`**
     # -- it waits for EOF, and EOF is not in our hands (see the note on
@@ -7303,6 +7277,8 @@ async def _dorossi_via_claude_code(
         # previously only the two-tier watchdog guarded the inside of the loop,
         # while these two lines outside it were not guarded at all.
         rc = await _dorossi_reap_proc(proc)
+        input_task.cancel()
+        await asyncio.gather(input_task, return_exceptions=True)
         err = await _dorossi_drain_stderr(err_task)
     if rc is None:
         # Not even the rc can be obtained (the process is still there after the

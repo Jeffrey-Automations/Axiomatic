@@ -57,6 +57,15 @@ def test_the_fixture_really_is_undecodable():
         UNDECODABLE.decode("utf-8")
 
 
+def test_generation_config_invalid_encoding_is_an_explicit_config_error(tmp_path):
+    from _generation_config import load_generation_profile
+    path = tmp_path / "generation_config.json"
+    path.write_bytes(UNDECODABLE)
+    with pytest.raises(ValueError, match="generation config: invalid JSON") as exc:
+        load_generation_profile(path)
+    assert isinstance(exc.value.__cause__, UnicodeDecodeError)
+
+
 def test_a_decode_error_is_not_an_os_error():
     """整份測試的前提。`except OSError` 接不住它——這就是缺陷的根。"""
     assert issubclass(UnicodeDecodeError, ValueError)
@@ -146,7 +155,7 @@ def test_the_rpc_config_falls_back(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("const, loader", [
     ("GAMES_FILE", "_load_game_whitelist"),
     ("MUSIC_FILE", "_load_music_rules"),
-    ("RPC_CONFIG_FILE", "_load_claude_detection"),
+    ("RPC_CONFIG_FILE", "_load_ai_config"),
 ])
 def test_the_presence_configs_fall_back(tmp_path, monkeypatch, capsys,
                                         const, loader):
@@ -940,6 +949,7 @@ def test_a_marker_deleted_mid_read_is_not_dirty(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 _GUARDED = {
+    ("_generation_config.py", "load_generation_profile"),
     ("_bot_config.py", "load_bot_config"),
     ("_batch_config.py", "load_batch_config"),
     ("_batch_config.py", "read_raw_batch_config"),
@@ -948,7 +958,7 @@ _GUARDED = {
     ("discord_rpc.py", "load_rpc_config"),
     ("presence_probe.py", "_load_game_whitelist"),
     ("presence_probe.py", "_load_music_rules"),
-    ("presence_probe.py", "_load_claude_detection"),
+    ("presence_probe.py", "_load_ai_config"),
     # webrunner 共用層。前三個是「吞」，後兩個是**刻意往外拋**——理由見上面那段
     # 區塊註解（佇列的「空」在下游是合法值，退回空值 ＝ 靜默拿錯內容產圖）。
     ("_webrunner_shared.py", "reconcile_todo_with_disk"),

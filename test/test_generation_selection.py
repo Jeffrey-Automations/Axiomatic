@@ -358,6 +358,25 @@ def test_stream_child_hands_the_override_to_a_real_child(files, monkeypatch, tmp
     assert "PROFILE=v4_5" in log_path.read_text(encoding="utf-8")
 
 
+def test_real_child_uses_parent_models_despite_disk_change(files, tmp_path):
+    """子行程拿父行程交下來的模型清單，不再自己讀可能已經改過的 `batch_config.json`。
+
+    這裡用**這個 checkout 的預設 profile**（沒有覆寫變數）：子行程從 repo 根目錄讀生成設定，
+    而散布版的 repo 裡不一定有 `generation_config.json`。"""
+    profile = gc.load_generation_profile()
+    models = ("Pinned A", "Pinned B")
+    env = {gc.MODELS_ENV: json.dumps(models),
+           "WEBRUNNER_GENERATION_IDENTITY": profile.identity(models)}
+    script = (
+        f"import sys; sys.path.insert(0, {str(REPO_ROOT / 'axiomatic')!r}); "
+        "import _webrunner_shared as ws; "
+        "ws.require_expected_profile(ws.GENERATION_IDENTITY); "
+        f"assert ws.GENERATION_MODELS == {models!r}"
+    )
+    assert sup.stream_child([sys.executable, "-c", script], None,
+                            extra_env=env, cwd=str(tmp_path)) == 0
+
+
 # ---- 啟動器 -----------------------------------------------------------------
 
 def _load_launcher(name):
@@ -414,6 +433,19 @@ def _launcher(name, tmp_path, monkeypatch, rounds=2, platform="discord"):
     monkeypatch.setattr(module, "time", _Clock())
     monkeypatch.setattr(sys, "argv", [name])
     if "webrunner" in name:
+        # 批次監督者啟動時會載入一次生成設定（`load_generation_profile`），而散布版的 repo
+        # 不帶 `generation_config.json`；改讀 `tmp_path` 裡那份，讓 v5／v4_5 兩套都在。
+        # 匯入時會照環境變數載入一次預設 profile，先把覆寫值拿掉再匯入。
+        override = os.environ.pop(ENV, None)
+        try:
+            import axiomatic._generation_config as launcher_gc
+        finally:
+            if override is not None:
+                os.environ[ENV] = override
+        config = _config(tmp_path)
+        real_load = launcher_gc.load_generation_profile
+        monkeypatch.setattr(launcher_gc, "load_generation_profile",
+                            lambda _path=None, **kw: real_load(config, **kw))
         monkeypatch.setattr(module, "_chrome_slot", _Slot())
         monkeypatch.setattr(module, "_live_webrunner_pid", lambda: (None, True))
         monkeypatch.setattr(module, "_save_pid", lambda _pid: None)
@@ -446,6 +478,27 @@ _LAUNCHERS = [
     ("start_discord_bot.py", "discord", ("telegram", "batch")),
     ("start_webrunner.py", "batch", ("discord", "telegram")),
 ]
+
+
+def test_launcher_pins_preflight_profile_and_models_across_restarts(files, tmp_path, monkeypatch):
+    sup.write_generation_selection("batch", "v4_5")
+    module, _ = _launcher("start_webrunner.py", tmp_path, monkeypatch)
+    profile = gc.load_generation_profile(_config(tmp_path), profile="v5")
+    models = ("Original model", "Backup model")
+    monkeypatch.setattr(sys, "argv", ["start_webrunner.py", *profile.launcher_args(models)])
+    seen = []
+
+    def child(_cmd, _log, **kwargs):
+        env = kwargs["extra_env"]
+        resolved = profile.resolve_models(["Disk changed"], env[gc.MODELS_ENV])
+        assert env["WEBRUNNER_GENERATION_IDENTITY"] == profile.identity(models)
+        seen.append((os.environ[ENV], resolved))
+        return 1 if len(seen) == 1 else 0
+
+    monkeypatch.setattr(module, "stream_child", child)
+    assert module.main() == 0
+    assert seen == [("v5", models)] * 2
+    assert not files["batch"].exists()
 
 
 def _write(target, profile):

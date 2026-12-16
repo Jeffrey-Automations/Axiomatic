@@ -85,6 +85,13 @@ RC_SETUP_INCOMPLETE = 5
 RC_ZERO_PROGRESS = 3
 RC_GENERATION_BLOCKED = 4
 RC_SERVED_ONESHOT = 6
+# 7 = **the generation profile is unavailable or changed mid-run**: the child
+#     refuses to keep generating under settings that no longer match what this
+#     run started with. Respawning reads the same file and fails the same way, so
+#     it needs a human. Upstream uses 6 for this; here 5 is `RC_SETUP_INCOMPLETE`
+#     and 6 is `RC_SERVED_ONESHOT`, so it takes 7, the first value neither rc
+#     contract has used.
+RC_PROFILE_CHANGED = 7
 
 
 def webrunner_exit_needs_human(rc: int) -> bool:
@@ -95,7 +102,7 @@ def webrunner_exit_needs_human(rc: int) -> bool:
     chance of succeeding" — but the subject differs (webrunner child vs bot
     child), so these are deliberately two functions.
     """
-    return rc in (RC_GENERATION_BLOCKED, RC_SETUP_INCOMPLETE)
+    return rc in (RC_GENERATION_BLOCKED, RC_SETUP_INCOMPLETE, RC_PROFILE_CHANGED)
 
 
 def child_exit_is_fatal(rc: int) -> bool:
@@ -442,11 +449,18 @@ def trim_log(path, *, max_bytes: int, keep_bytes: int) -> None:
     if size <= max_bytes:
         return
     try:
-        with path.open("rb") as handle:
-            handle.seek(size - keep_bytes)
-            handle.readline()          # drop the half-line where the seek landed
-            tail = handle.read()
-        path.write_bytes(tail)
+        try:
+            from _shared_files import file_lock
+        except ImportError:
+            from ._shared_files import file_lock
+        with file_lock(path):
+            with path.open("rb") as handle:
+                if os.fstat(handle.fileno()).st_size <= max_bytes:
+                    return
+                handle.seek(-keep_bytes, os.SEEK_END)
+                handle.readline()
+                tail = handle.read()
+            path.write_bytes(tail)
     except OSError as error:
         print(f"trim_log({path.name}) failed: {error!r}", file=sys.stderr)
 
@@ -613,7 +627,11 @@ def prune_log_by_age(path, *, max_age_sec: float,
         now = time.time()
     cutoff = now - max_age_sec
     try:
-        with open(path, "r+b") as handle:
+        try:
+            from _shared_files import file_lock
+        except ImportError:
+            from ._shared_files import file_lock
+        with file_lock(Path(path)), open(path, "r+b") as handle:
             mtime = os.fstat(handle.fileno()).st_mtime
             data = handle.read()
             cut = _age_cut(data, cutoff=cutoff, now=now, mtime=mtime)
@@ -833,6 +851,7 @@ def reap_child(proc, log, *, grace_sec: float, kill_sec: float) -> int:
 
 
 def stream_child(cmd: list[str], log, *, cwd: str, on_spawn=None,
+                 extra_env: dict[str, str] | None = None,
                  pump_name: str = "log-pump",
                  grace_sec: float = 30.0, kill_sec: float = 10.0) -> int:
     """跑一次子行程，把它的 stdout＋stderr 同時寫到主控台與記錄檔，回 rc。
@@ -867,6 +886,8 @@ def stream_child(cmd: list[str], log, *, cwd: str, on_spawn=None,
     具名測試就是它的全部覆蓋。
     """
     env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
     env["PYTHONIOENCODING"] = "utf-8"
     spawn = _job_popen if any(str(part).endswith("webrunner_je_only.py") for part in cmd) else subprocess.Popen
     job_options = {"guarded": True} if spawn is _job_popen else {}
@@ -1063,7 +1084,11 @@ def write_generation_selection(key: str, profile: str, *, platform: str | None =
         temporary = Path(handle.name)
         handle.write(payload + "\n")
     try:
-        os.replace(temporary, path)
+        try:
+            from _shared_files import replace_retry
+        except ImportError:
+            from ._shared_files import replace_retry
+        replace_retry(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return path
@@ -1129,8 +1154,8 @@ def take_generation_selection(key: str, *, platform: str | None = None,
         f"（之後的重生都沿用；下一次沒有指定的啟動回到預設）{kept}。")
 
 
-def apply_generation_selection(key: str, log, *,
-                               platform: str | None = None) -> str | None:
+def apply_generation_selection(key: str, log, *, platform: str | None = None,
+                               explicit: str | None = None) -> str | None:
     """監督者啟動時呼叫**一次**（拿到單一實例鎖之後、第一次 spawn 之前）。
 
     有新鮮的選擇 → 放進 `os.environ[GENERATION_PROFILE_ENV]`；沒有 → 把這個變數拿掉。
@@ -1138,14 +1163,20 @@ def apply_generation_selection(key: str, log, *,
     把監督者點起來（與 `stream_child` 覆寫 `PYTHONIOENCODING` 同一個理由）。只有這裡會
     設定它，所以之後每一次重生都拿到同一個值。回傳這次用的覆寫名稱（None ＝ 預設）。
     """
-    profile, note = take_generation_selection(key, platform=platform)
+    if explicit is None:
+        profile, note = take_generation_selection(key, platform=platform)
+    else:
+        profile = explicit.strip()
+        if not profile:
+            raise ValueError("empty generation profile")
+        discard_generation_selection(key, platform=platform)
+        note = f"supervisor: 使用啟動參數指定的生成設定 {profile}。"
     if note:
         say(log, note)
     if profile is None:
         inherited = os.environ.pop(GENERATION_PROFILE_ENV, None)
         if inherited is not None:
             say(log, f"supervisor: 不沿用呼叫端環境裡的 {GENERATION_PROFILE_ENV}；"
-                     f"只有 wake_autostart.py --profile 能指定這一次的生成設定，"
                      f"這次用預設生成設定。")
     else:
         os.environ[GENERATION_PROFILE_ENV] = profile

@@ -138,7 +138,19 @@ def close_process_job(proc) -> bool:
 
 
 def _relay_argv(argv, job):
-    return [sys.executable, "-u", str(Path(__file__).resolve()), "--relay", job.event_name, *argv]
+    return [sys._base_executable, "-I", "-S", "-u", str(Path(__file__).resolve()), "--relay", job.event_name, *argv]
+
+
+async def send_stdin(stream, payload: bytes, backend: str) -> None:
+    """後端可能先大量輸出才讀 stdin。由獨立工作寫入，讓兩條讀取管線同時流動。"""
+    try:
+        stream.write(payload)
+        await stream.drain()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"[dorossi] {backend} stdin failed: {type(error).__name__}", file=sys.stderr)
+    finally:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            stream.close()
 
 
 async def create_subprocess_exec(*argv, **kwargs):
@@ -184,6 +196,22 @@ def popen(argv, *, guarded: bool = False, keep_alive: bool = False, **kwargs):
             kwargs["env"] = {**(kwargs.get("env") or os.environ), "_PROCESS_START_GATE": job.event_name}
             if keep_alive:
                 kwargs["env"]["_PROCESS_KEEP_JOB"] = job.name
+            # venvlauncher 會在我們指派 job 前另起直譯器。直接啟動同一個 base
+            # Python，保留原 argv 與虛擬環境，讓等待閘門的 PID 就是受指派的 PID。
+            interpreter = Path(argv[0]).absolute()
+            config = interpreter.parent.parent / "pyvenv.cfg"
+            if interpreter.parent.name.lower() == "scripts" and config.is_file():
+                settings = config.read_text(encoding="utf-8").splitlines()
+                home = None
+                for line in settings:
+                    key, _, value = line.partition("=")
+                    if key.strip().lower() == "home":
+                        home = value.strip()
+                        break
+                if not home:
+                    raise OSError("virtual environment has no interpreter home")
+                kwargs["executable"] = str(Path(home) / interpreter.name)
+                kwargs["env"]["__PYVENV_LAUNCHER__"] = str(interpreter)
             command = argv
         else:
             command = _relay_argv(argv, job)

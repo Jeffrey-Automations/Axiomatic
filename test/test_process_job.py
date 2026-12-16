@@ -144,8 +144,7 @@ def test_cooperating_gate_keeps_script_identity(real_jobs, tmp_path):
                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stdout, stderr = proc.communicate(timeout=10)
     assert proc.returncode == 0 and not stderr
-    # 虛擬環境的轉接殼與實際直譯器會有不同 PID，但 argv 不得改成轉接腳本。
-    assert int(stdout.strip()) > 0
+    assert int(stdout.strip()) == proc.pid
     assert proc.args == [sys.executable, str(script)]
 
 
@@ -217,3 +216,59 @@ def test_parent_exit_cleans_backends_but_preserves_an_independent_batch(real_job
                 psutil.Process(pid).kill()
             except psutil.NoSuchProcess:
                 pass
+
+
+def test_delayed_assignment_covers_the_actual_guarded_interpreter(real_jobs, tmp_path, monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    class SlowJob(jobs.ProcessJob):
+        def assign(self, pid):
+            time.sleep(0.4)
+            super().assign(pid)
+
+    monkeypatch.setattr(jobs, "_new_job", SlowJob)
+    script = tmp_path / "cooperating.py"
+    script.write_text(
+        f"import os,sys,time;sys.path.insert(0,{str(Path(jobs.__file__).parent)!r})\n"
+        "from _process_job import wait_start_gate\nassert wait_start_gate()\n"
+        "print(os.getpid(),flush=True)\ntime.sleep(10)\n", encoding="utf-8")
+    proc = jobs.popen([sys.executable, str(script)], guarded=True,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                      creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        pid = int(proc.stdout.readline())
+        kernel = jobs._kernel()
+        check = kernel.IsProcessInJob
+        check.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        try:
+            member = wintypes.BOOL()
+            assert check(handle, jobs._jobs[proc].handle, ctypes.byref(member))
+            assert member.value
+        finally:
+            kernel.CloseHandle(handle)
+    finally:
+        jobs.close_process_job(proc)
+        proc.communicate(timeout=5)
+
+
+def test_shell_and_background_job_reap_a_descendant_holding_stdout(real_jobs, monkeypatch, tmp_path):
+    import _gui_control as gui
+
+    child = ("import subprocess,sys; subprocess.Popen([sys.executable,'-c',"
+             "'import time; time.sleep(45)']); print('ready')")
+    monkeypatch.setattr(gui, "shell_argv", lambda *_a, **_k: [sys._base_executable, "-c", child])
+    result = gui.run_shell("test", timeout=10, cwd=tmp_path)
+    assert not result["timed_out"] and result["output"].strip() == "ready"
+    job = gui.job_start("test", cwd=tmp_path)
+    try:
+        for _ in range(500):
+            if not gui.job_log(job)["running"]:
+                break
+            time.sleep(.02)
+        assert not gui.job_log(job)["running"]
+        assert "ready" in gui.job_log(job)["text"]
+    finally:
+        gui.job_stop(job)
+        gui.job_clear()

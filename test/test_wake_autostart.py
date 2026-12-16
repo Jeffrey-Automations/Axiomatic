@@ -159,6 +159,7 @@ def test_everything_registered_is_woken_unless_one_side_is_asked_for(
     """
     monkeypatch.setattr(ia, "registered_tasks", lambda: list(_REGISTERED))
     woken: list[str] = []
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: ([], True))
     monkeypatch.setattr(wa, "wake", lambda name: woken.append(name) or 0)
     assert wa.main(argv) == 0
     assert woken == expected
@@ -172,6 +173,7 @@ def test_nothing_registered_is_a_failure_that_says_what_to_run(monkeypatch, caps
 
 
 def test_one_failure_makes_the_whole_run_fail(monkeypatch):
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: ([], True))
     monkeypatch.setattr(ia, "registered_tasks", lambda: list(_REGISTERED))
     monkeypatch.setattr(
         wa, "wake", lambda name: 1 if name == ia.BATCH_TASK[0] else 0)
@@ -246,7 +248,7 @@ def profile_config(tmp_path, monkeypatch):
     }}
     path.write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setattr(wa, "GENERATION_CONFIG_FILE", path)
-    monkeypatch.setattr(wa, "_profile_processes", lambda: ([], True))
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: ([], True))
     return path, data
 
 
@@ -322,11 +324,10 @@ def test_profile_is_handed_to_exactly_the_woken_tasks(profile_config, monkeypatc
     assert not list(sup.BOT_GENERATION_SELECTION_FILE.parent.glob(".generation-selection-*.tmp"))
 
 
-def test_the_default_profile_writes_nothing_and_does_not_require_idle(profile_config, monkeypatch):
+def test_the_default_profile_writes_nothing_when_idle(profile_config, monkeypatch):
     path, _data = profile_config
     original = path.read_bytes()
     sup.write_generation_selection("bot", "v4_5", platform="discord")   # 先前失敗的叫醒留下來的
-    monkeypatch.setattr(wa, "_profile_processes", lambda: pytest.fail("not selecting"))
     monkeypatch.setattr(wa, "wake", lambda *_a: 0)
     assert wa.main(["--profile", "v5"]) == 0
     assert path.read_bytes() == original
@@ -357,7 +358,7 @@ def test_a_refused_wake_does_not_leave_its_selection_behind(profile_config, monk
 def test_busy_or_unknown_process_state_blocks_selection(profile_config, monkeypatch, processes):
     path, _data = profile_config
     original = path.read_bytes()
-    monkeypatch.setattr(wa, "_profile_processes", lambda: processes)
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: processes)
     monkeypatch.setattr(wa, "_schtasks", lambda *_a: pytest.fail("must not query or run"))
     monkeypatch.setattr(wa, "wake", lambda *_a: pytest.fail("must not wake"))
     assert wa.main(["--profile", "v4_5"]) == 1
@@ -372,7 +373,7 @@ def test_invalid_selection_does_not_write_or_wake(profile_config, monkeypatch, n
         data["profiles"]["v4_5"]["settings"]["steps"] = 0
         path.write_text(json.dumps(data), encoding="utf-8")
     original = path.read_bytes()
-    monkeypatch.setattr(wa, "_profile_processes", lambda: pytest.fail("must validate first"))
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: pytest.fail("must validate first"))
     monkeypatch.setattr(wa, "wake", lambda *_a: pytest.fail("must not wake"))
     assert wa.main(["--profile", name]) == 1
     assert path.read_bytes() == original
@@ -386,7 +387,7 @@ def test_the_selection_is_validated_even_if_the_shell_carries_another_override(
     data["profiles"]["v4_5"]["settings"]["steps"] = 0
     path.write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setenv(sup.GENERATION_PROFILE_ENV, "v5")
-    monkeypatch.setattr(wa, "_profile_processes", lambda: pytest.fail("must validate first"))
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: pytest.fail("must validate first"))
     monkeypatch.setattr(wa, "wake", lambda *_a: pytest.fail("must not wake"))
     assert wa.main(["--profile", "v4_5"]) == 1
 
@@ -469,13 +470,21 @@ def test_cancelling_the_menu_wakes_nothing(profile_config, monkeypatch, abort):
 
 @pytest.mark.parametrize("processes", [([123], True), ([], False)])
 def test_no_menu_while_project_processes_run(profile_config, monkeypatch, capsys, processes):
-    """有行程在跑時選別套只會被拒；不問，照原本的方式（預設）叫醒。"""
-    monkeypatch.setattr(wa, "_profile_processes", lambda: processes)
+    """有行程在跑時，不可假定新叫醒的批次與既有 bot 使用同一套設定。"""
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: processes)
     _terminal(monkeypatch)                                   # 一問就 fail
     seen = _record_wakes(monkeypatch)
-    assert wa.main(["--batch-only"]) == 0
-    assert seen == {BATCH_TASK: None}
+    assert wa.main(["--batch-only"]) == 1
+    assert not seen
     assert "不顯示版本選單" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [[], ["--profile", "v5"]])
+def test_noninteractive_default_cannot_split_profiles(profile_config, monkeypatch, args):
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kwargs: ([123], True))
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--batch-only", *args]) == 1
+    assert not seen
 
 
 @pytest.mark.parametrize("argv", [["--presence-only"], ["--profile", "v4_5"], ["--list-profiles"]])
@@ -547,12 +556,15 @@ def test_failed_atomic_replace_writes_nothing_and_removes_temp(profile_config, m
 
     def flaky(src, dst):
         calls.append(dst)
-        if len(calls) == len(_REGISTERED):              # 最後一支（批次）寫不進去
+        # 批次那一份一直寫不進去。用目的地判斷而不是用呼叫次數：寫入會對 `PermissionError`
+        # 重試幾次（`_shared_files.replace_retry`），只失敗一次的替身會被重試蓋過去。
+        if dst == sup.generation_selection_file("batch"):
             raise PermissionError("denied")
         return real_replace(src, dst)
     monkeypatch.setattr(sup.os, "replace", flaky)
     assert wa.main(["--profile", "v4_5"]) == 1
-    assert len(calls) == len(_REGISTERED)
+    assert set(calls) == {sup.generation_selection_file(*wa.selection_target(name))
+                          for name in _REGISTERED}
     assert _no_selections(), "寫到一半失敗，已經寫好的那幾支也要收回"
     assert not list(sup.BOT_GENERATION_SELECTION_FILE.parent.glob(".generation-selection-*.tmp"))
 
@@ -572,6 +584,28 @@ class _ProfileProcess:
 
     def cwd(self):
         return str(self.directory)
+
+
+@pytest.mark.parametrize("override, config_edited, allowed", [
+    ("", False, True), ("v5", False, True), ("v4_5", False, False), ("", True, False),
+])
+def test_wake_checks_the_running_bot_before_starting_default_batch(
+        tmp_path, monkeypatch, override, config_edited, allowed):
+    import psutil
+    path = tmp_path / "generation_config.json"
+    path.write_text(json.dumps({"active_profile": "v5", "profiles": {"v5": {}, "v4_5": {}}}),
+                    encoding="utf-8")
+    target = tmp_path / "discord_bot.py"
+    bot = _ProfileProcess(os.getpid() + 100, target, tmp_path)
+    bot.environ = lambda: {sup.GENERATION_PROFILE_ENV: override}
+    bot.create_time = lambda: path.stat().st_mtime + (-1 if config_edited else 1)
+    monkeypatch.setattr(wa, "GENERATION_CONFIG_FILE", path)
+    monkeypatch.setattr(wa, "_PROFILE_PROCESS_PATHS", (target,))
+    monkeypatch.setattr(psutil, "process_iter", lambda **_kw: iter([bot]))
+    monkeypatch.setattr(ia, "registered_tasks", lambda: list(_REGISTERED))
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--batch-only"]) == (0 if allowed else 1)
+    assert bool(seen) is allowed
 
 
 @pytest.mark.parametrize("relative", [True, False])

@@ -69,7 +69,7 @@ async def main() -> int:
     discord_bot.client.change_presence = fake_change_presence  # type: ignore
     # 這個 e2e 測 Spotify → Game → None 三段，Claude 偵測會污染 test 3
     #（claude.exe 真的在跑），所以整段把它 mock 掉。
-    presence_probe.probe_claude_code = lambda: None  # type: ignore
+    presence_probe.probe_ai_tools = lambda: {}  # type: ignore
 
     async def fake_smtc_spotify(timeout=6.0):
         return {"title": "Bohemian Rhapsody", "artist": "Queen",

@@ -654,6 +654,7 @@ def test_main_reports_a_failed_start_without_starting_the_batch(monkeypatch, cap
     訊息寫「start_driver failed」而不是「set_driver failed」：失敗可能發生在 `set_driver`
     之前，那句話會把人送去查一個根本沒被呼叫的函式。
     """
+    monkeypatch.setattr(ws, "publish_generation_identity", lambda _identity: None)
     monkeypatch.setattr(ws, "log_code_fingerprint", lambda: None)
     monkeypatch.setattr(je, "read_credentials", lambda _p: ("someone@example.invalid", "pw"))
     monkeypatch.setattr(ws, "run_preflight", lambda _server: True)
@@ -669,3 +670,25 @@ def test_main_reports_a_failed_start_without_starting_the_batch(monkeypatch, cap
     assert je.main() == 1
     err = capsys.readouterr().err
     assert "start_driver failed" in err and "set_raise_wrapper_errors" in err, err
+
+
+def test_restart_reaps_only_the_known_driver_tree_before_starting_again(monkeypatch):
+    proc = types.SimpleNamespace(pid=123, poll=lambda: None)
+    driver = types.SimpleNamespace(service=types.SimpleNamespace(process=proc))
+    calls = []
+
+    def fail_quit():
+        proc.poll = lambda: 1
+        raise OSError("driver gone")
+
+    monkeypatch.setattr(je, "wr", types.SimpleNamespace(current_webdriver=driver, quit=fail_quit))
+    monkeypatch.setattr(je, "_CURRENT_SNAPSHOT_PROFILE", None)
+    monkeypatch.setattr(je, "_SUPPRESS_ORPHAN_SWEEP", False)
+    monkeypatch.setattr(je, "_driver_tree", {})
+    monkeypatch.setattr(ws, "verify_capture_tree", lambda pid: {pid: 1.0, 124: 2.0, 125: None})
+    monkeypatch.setattr(ws, "verify_reap_tree", lambda tree: calls.append(dict(tree)))
+    monkeypatch.setattr(je, "start_driver", lambda: calls.append("start"))
+    monkeypatch.setattr(je, "_setup_session", lambda *_args: True)
+    je._restart_chrome_session("user", "password")
+    assert calls == [{123: 1.0, 124: 2.0}, "start"]
+    assert not je._driver_tree

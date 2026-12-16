@@ -379,16 +379,24 @@ _KNOWN_QUEUE_FILE_READERS = {
 
 
 def _queue_file_constants(trees) -> set[str]:
-    """各模組裡 `X = <任何東西> / "<契約檔名>"` 的 X（兩側常數名不同，檔名相同）。"""
+    """Find queue and fallback constants in both legacy and profile-based assignments."""
     found: set[str] = set()
     for _module, tree in trees:
         for node in tree.body:
             value = getattr(node, "value", None)
-            if (isinstance(node, ast.Assign) and isinstance(value, ast.BinOp)
-                    and isinstance(value.op, ast.Div)
-                    and isinstance(value.right, ast.Constant)
-                    and value.right.value in _QUEUE_FILE_NAMES):
-                found |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if not isinstance(node, ast.Assign):
+                continue
+            for expr in ast.walk(value):
+                if ((isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div)
+                     and isinstance(expr.right, ast.Constant)
+                     and expr.right.value in _QUEUE_FILE_NAMES)
+                        or (isinstance(expr, ast.Attribute)
+                            and isinstance(expr.value, ast.Attribute)
+                            and expr.value.attr in {"todo", "fallback"}
+                            and isinstance(expr.value.value, ast.Name)
+                            and expr.value.value.id == "GENERATION_PROFILE")):
+                    found.update(t.id for t in node.targets if isinstance(t, ast.Name))
+                    break
     return found
 
 
@@ -792,6 +800,8 @@ def test_a_bulk_command_on_an_unknown_list_writes_nothing(command, monkeypatch):
 # key = `discord_bot.py` 裡會呼叫 `write_todo_entries` 的函式名；
 # value = 它為什麼不會弄掉角色2 的位置空白列。
 _REVIEWED_MUTATORS = {
+    "write_todo_edit":
+        "鎖內比對原始清單後直接交給寫入器，保留所有位置空白列。",
     "write_todo_entries":
         "寫入器本身：原樣寫出呼叫端給的清單，不做任何過濾。",
     "cmd_character_add":
@@ -828,10 +838,8 @@ _REVIEWED_MUTATORS = {
         "只在 `end` 標記那條路寫檔，而且只寫**主提示詞佇列**——那個佇列沒有位置"
         "空白列（空白列只在 `todo_character2.md` 有語意）。做的事是把第一個 `end` "
         "行 pop 掉，其餘原樣寫回。",
-    "_pop_cursor":
-        "在游標位置 pop 一筆。角色2 佇列由呼叫端傳 `preserve_blank=True`，而且 pop "
-        "之前有 front-match 守衛（游標那筆不等於剛消耗的 entry 就不動），所以使用者"
-        "手動重排／刪除時不會被蓋掉。長度只減一、其餘列原樣寫回。",
+    "_finish_pop":
+        "角色 2 讀取時保留空白列，核對操作前後的清單雜湊後只移除游標指定的那一列。",
 }
 
 # 「會寫佇列檔」的判準。判準是**呼叫哪個寫入器**，不是模組——bot 用
@@ -863,22 +871,8 @@ def _project_module_asts():
 def _todo_writers(trees) -> dict:
     """`[(模組名, AST)]` → `{函式名: 模組名}`——定義或呼叫任何 `write_todo_*` 的函式。
 
-    **這一支 2026-09-09 從「掃 `discord_bot.py` 的原始碼子字串」改成「掃全專案的
-    AST 呼叫節點」，兩個方向都是實際的缺口：**
-
-    * **範圍**：規則是 `CLAUDE.md` 的 todo 契約，而那份契約明文同時綁住 bot 的
-      `write_todo_entries` 與產圖批次的 `write_todo_characters`。舊版只掃
-      `discord_bot.py`，於是 `_webrunner_shared.py` 的兩個寫入點
-      （`run_batch` 的 `end` 標記消耗、`_pop_cursor`）**從來沒有被要求列管**——
-      而 `_pop_cursor` 正是唯一會動到 `todo_character2.md` 的地方，也就是位置空白列
-      唯一有語意的那個佇列。這是「規則跟模組無關、
-      範圍卻寫死一個檔案」的又一個實例。
-    * **判準**：舊版是 `"write_todo_entries" in ast.unparse(node)`，也就是**子字串**
-      ——一個只在 docstring 裡提到寫入器名字的函式會被算成寫入器。本 repo 對這個形狀
-      有明文結論（用 AST 不要用子字串），這裡是漏網的一處。
-
-    歸屬取**最內層**的函式：`_pop_cursor` 是巢狀在 `run_batch` 裡的，兩邊都算的話
-    `run_batch` 會被要求為一件它自己沒做的事寫理由，而那種理由只會誤導下一個人。
+    掃描所有專案模組的呼叫節點，排除只在文件提及寫入器的函式。
+    巢狀呼叫只歸屬給最內層的函式。
     """
     found: dict[str, str] = {}
 
@@ -938,7 +932,7 @@ def test_the_writer_scan_actually_reaches_both_sides():
     真實資料乾淨時，「掃全專案」與「只掃 `discord_bot.py`」的違規清單都是空的
     ——兩者在輸出上分不出來。所以直接量族群：
     寫入器必須來自一個以上的模組，而且產圖批次那一側一定要在裡面（唯一會動到
-    `todo_character2.md` 的 `_pop_cursor` 就住在那裡，而位置空白列只在那個佇列
+    `todo_character2.md` 的 `_finish_pop` 就住在那裡，而位置空白列只在那個佇列
     有語意）。
     """
     trees = _project_module_asts()
@@ -953,7 +947,7 @@ def test_the_writer_scan_actually_reaches_both_sides():
         "產圖批次那一側的寫入點被搬走了？兩種都要人看一眼。")
     assert "_webrunner_shared.py" in modules, (
         f"掃描沒看到產圖批次那一側（實際：{sorted(modules)}）。"
-        "`_pop_cursor` 是唯一會動到 `todo_character2.md` 的地方。")
+        "`_finish_pop` 是唯一會動到 `todo_character2.md` 的地方。")
 
 
 def test_the_writer_scan_looks_at_calls_not_at_source_text():
@@ -986,9 +980,6 @@ def test_the_writer_scan_looks_at_calls_not_at_source_text():
 def test_a_nested_writer_is_attributed_to_the_innermost_function():
     """歸屬取最內層——外層不該被要求為一件它自己沒做的事寫理由。
 
-    這不是假設：`_webrunner_shared._pop_cursor` 真的是巢狀在 `run_batch` 裡的，而
-    `run_batch` 另外有自己的（`end` 標記）寫入點。兩者的理由完全不同，混在一起寫
-    只會誤導下一個人。
     """
     source = textwrap.dedent('''
         def outer():

@@ -88,7 +88,7 @@ from _batch_config import (
 )
 from _bot_config import BOT_CONFIG_FILE, load_bot_config
 from _generation_config import (
-    GENERATION_PROFILE, require_current_profile, generation_process_matches,
+    GENERATION_PROFILE, MODELS_ENV, require_current_profile, generation_process_matches,
 )
 from _webrunner_location import (WEBRUNNER_SOURCE_ENV, WEBRUNNER_SOURCE_CONFIG,
     WEBRUNNER_SOURCE_INSTALLED, WEBRUNNER_SOURCE_SIBLING, resolve_webrunner_path)
@@ -158,12 +158,14 @@ import _resource_report
 # / !queue / !eta 只是「啟動快照」預覽，僅引用這些純原語（pair_todos／character_
 # folder_name／END_SENTINEL／is_end_marker）；動態消費決策（decide／simulate）仍是
 # webrunner-only，bot 不碰。
+from _shared_files import async_file_lock, atomic_text, file_lock, replace_retry
 import _queue_consume
 from _queue_consume import END_SENTINEL, is_end_marker as _is_end_marker
 # 單一實例鎖（見 main()）。`_supervisor` 是被動共用模組（純 stdlib、不 import
 # discord_bot），啟動器與本檔共用同一份鎖實作與同一個「已有實例」rc 契約。
 from _supervisor import (
     LOG_PRUNE_INTERVAL_SEC,
+    RC_PROFILE_CHANGED,
     log_retention_sec,
     prune_log_by_age,
     start_log_pump,
@@ -402,8 +404,7 @@ _METRICS_ERRORS: int = 0
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-GENERATION_MODELS = (GENERATION_PROFILE.model_candidates
-                     or tuple(load_batch_config()["model_candidates"]))
+GENERATION_MODELS = GENERATION_PROFILE.resolve_models(load_batch_config()["model_candidates"])
 GENERATION_IDENTITY = GENERATION_PROFILE.identity(GENERATION_MODELS)
 
 # ---------- 這個行程服務哪一個平台 -----------------------------------------
@@ -430,7 +431,8 @@ BOT_LOCK_FILE = _platform_state(PROJECT_ROOT / ".discord_bot.lock")
 # 指令讓位（`batch_supervision_denied_notice()`），而不是 spawn 第二個監督者。
 BATCH_SUPERVISOR_LOCK_FILE = PROJECT_ROOT / ".batch_supervisor.lock"
 PROMPT_FILE = GENERATION_PROFILE.fallback.prompt
-DEFAULT_PROMPT_FILE = PROJECT_ROOT / "default_prompt.md"
+DEFAULT_PROMPT_FILE = (PROJECT_ROOT / "default_prompt.md" if GENERATION_PROFILE.name in {"v5", "legacy"}
+                       else PROMPT_FILE)
 CHARACTER1_FILE = GENERATION_PROFILE.fallback.character1
 CHARACTER2_FILE = GENERATION_PROFILE.fallback.character2
 TODO_PROMPT_FILE = GENERATION_PROFILE.todo.prompt
@@ -546,7 +548,7 @@ def _list_label(path, source=None) -> str:
         "todo_character1.md": "角色1 佇列",
         "todo_character2.md": "角色2 佇列",
         "todo_undesired.md": "負面提示詞佇列",
-    }.get(name, "清單")
+    }.get(name.replace("_v4_5.md", ".md"), "清單")
 
 
 _VIEWER_COMMANDS = {
@@ -853,7 +855,8 @@ SCHEDULE_HORIZON_SEC = 7 * 24 * 3600
 # 寫入點：`cmd_run` 排好的當下。刪除點：`/run cancel`、立即 `/run`、到點觸發
 # （不論啟動成功與否）、以及還原時判定「錯過了」。**被取消（包含關機時事件迴圈
 # 取消所有工作）不刪**——那正是要留給下一個行程還原的情形。
-SCHEDULED_RUN_FILE = _platform_state(PROJECT_ROOT / "scheduled_run.json")
+SCHEDULED_RUN_FILE = _platform_state(
+    PROJECT_ROOT / GENERATION_PROFILE.state_name("scheduled_run.json"))
 # 重啟後發現排定時間已經過了，多久之內還補啟動。
 #
 # 十分鐘＝啟動器重啟退避上限（`start_discord_bot.RESTART_DELAY_MAX`，五分鐘）的兩倍：
@@ -871,7 +874,8 @@ _scheduled_run_restored: bool = False
 # 點：網路回來、開始接續的那一刻；`/stop`；任何一次 `/run`（新的批次取代了等待）；
 # 還原時發現已經有批次在跑。**沒有次數或時間上限**——擁有者裁定只有明確的停止
 # 指令能結束這個等待。
-NETWORK_RESUME_FILE = _platform_state(PROJECT_ROOT / "network_resume.json")
+NETWORK_RESUME_FILE = _platform_state(
+    PROJECT_ROOT / GENERATION_PROFILE.state_name("network_resume.json"))
 # 等網路回來時多久探一次。探一次在有網路時是幾十毫秒，斷網時最多幾秒（見
 # `_connectivity.PROBE_TIMEOUT_SEC`），而且丟在執行緒裡，不卡事件迴圈。
 NETWORK_RESUME_POLL_SEC = _connectivity.DEFAULT_POLL_SEC
@@ -1148,7 +1152,17 @@ def write_todo_entries(path: Path, entries: list[str]) -> None:
                 f"todo entry #{number} contains a line boundary {brk!r}; it "
                 f"would be read back as more than one entry")
     text = TODO_SEPARATOR.join(entries)
-    _safe_write(path, text + ("\n" if entries else ""))
+    with file_lock(TODO_FILE_1):
+        _safe_write(path, text + ("\n" if entries else ""))
+
+
+async def write_todo_edit(message, path: Path, before: list[str], entries: list[str]) -> bool:
+    async with async_file_lock(TODO_FILE_1):
+        if read_todo_entries(path) == before:
+            write_todo_entries(path, entries)
+            return True
+    await safe_reply(message, "編輯期間佇列已變更，請重新查看後再試。")
+    return False
 
 
 # An `end` line in todo_prompt.md is a stop marker: when the webrunner's
@@ -1239,12 +1253,28 @@ FAV_EMOJI = "⭐"
 DEL_EMOJI = "🗑️"
 
 
+def _backup_directory(original: Path) -> Path:
+    folder = BACKUP_DIR
+    if original.is_relative_to(PROJECT_ROOT):
+        for part in original.relative_to(PROJECT_ROOT).parent.parts:
+            if _is_unsafe_folder_name(part):
+                raise ValueError("invalid backup path")
+            folder = folder / part
+        return folder
+    return BACKUP_DIR
+
+
 def _backup_path_for(original: Path) -> Path:
     """Generate a unique .bak path under BACKUP_DIR for the given original."""
     ts = time.time()
     stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(ts))
     ms = f"{int(ts * 1000) % 1000:03d}"
-    return BACKUP_DIR / f"{original.name}.{stamp}.{ms}.bak"
+    folder = _backup_directory(original)
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"{original.name}.{stamp}.{ms}{time.time_ns()}.bak"
+    if _is_unsafe_folder_name(name):
+        raise ValueError("invalid backup name")
+    return folder / name
 
 
 def _atomic_write_text(path: Path, content: str, *,
@@ -1255,16 +1285,7 @@ def _atomic_write_text(path: Path, content: str, *,
     輪詢暫停標記與 DOM 請求檔），truncate-then-write 的空窗會讓它讀到 0 byte
     或半截 JSON。同一個目錄保證同檔案系統，Windows / POSIX 上 `os.replace`
     都是原子的。"""
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(content, encoding=encoding)
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover
-            pass
-        raise
+    atomic_text(path, content, encoding=encoding)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -1278,10 +1299,10 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     `emit_event` 每次都重新 open 附加（不是長期持有 handle），所以 `os.replace`
     換掉 inode 對它是安全的——下一次附加會解析到新的那個。
     """
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f".{path.name}.{time.time_ns()}.{os.getpid()}.tmp")
     try:
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     except OSError:
         try:
             tmp.unlink(missing_ok=True)
@@ -1462,10 +1483,15 @@ def _safe_write(path: Path, content: str, *, encoding: str = "utf-8") -> None:
         print(f"_safe_write: backup write failed for {path.name}: {error!r}",
               file=sys.stderr)
         raise _UndoBackupUnavailable(path, error) from error
-    _UNDO_STACK.append((path, backup))
+
     # 原子寫入：背景程式在每個角色邊界都會重讀這些佇列檔（見 CLAUDE.md →
     # todo file format），truncate-then-write 會讓它讀到空檔或半截的最後一行。
-    _atomic_write_text(path, content, encoding=encoding)
+    try:
+        _atomic_write_text(path, content, encoding=encoding)
+    except OSError:
+        backup.unlink(missing_ok=True)
+        raise
+    _UNDO_STACK.append((path, backup))
     _cleanup_old_backups(path, keep=10)
 
 
@@ -1474,7 +1500,7 @@ def _cleanup_old_backups(path: Path, *, keep: int = 10) -> None:
         return
     try:
         backups = sorted(
-            BACKUP_DIR.glob(f"{path.name}.*.bak"),
+            _backup_directory(path).glob(f"{path.name}.*.bak"),
             key=lambda p: p.stat().st_mtime,
         )
     except OSError:
@@ -1486,6 +1512,11 @@ def _cleanup_old_backups(path: Path, *, keep: int = 10) -> None:
             pass
 
 
+def _undo_targets() -> set[Path]:
+    return {TODO_PROMPT_FILE, TODO_FILE_1, TODO_FILE_2, TODO_UNDESIRED_FILE,
+            PROMPT_FILE, CHARACTER1_FILE, CHARACTER2_FILE, UNDESIRED_FILE, FAVORITES_FILE}
+
+
 def _reconstruct_undo_stack() -> None:
     """Bot restart 後 in-memory stack 空時，從 `.backup/` 依 mtime 重建。
     只在 _UNDO_STACK 為空時呼叫，避免重複塞。"""
@@ -1493,7 +1524,7 @@ def _reconstruct_undo_stack() -> None:
         return
     try:
         files = sorted(
-            BACKUP_DIR.glob("*.bak"), key=lambda p: p.stat().st_mtime,
+            BACKUP_DIR.rglob("*.bak"), key=lambda p: p.stat().st_mtime,
         )
     except OSError:
         return
@@ -1527,7 +1558,10 @@ def _reconstruct_undo_stack() -> None:
             # 依設計回 `False`（空字串的語意是「沒給參數」），而空字串正是上表
             # 會落到專案根的那兩格之一。
             continue
-        original = PROJECT_ROOT / name
+        original = next((path for path in _undo_targets()
+                         if path.name == name and _backup_directory(path) == b.parent), None)
+        if original is None:
+            continue
         _UNDO_STACK.append((original, b))
 
 
@@ -1572,8 +1606,10 @@ async def cmd_character_add(message: discord.Message, path: Path, label: str,
         return
     expanded = [e for e in new_entries for _ in range(repeat)]
     entries = read_todo_entries(path)
+    before = entries.copy()
     entries.extend(expanded)
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     added = len(expanded)
     plural = "entry" if added == 1 else "entries"
     note = f" (×{repeat} of {len(new_entries)} input)" if repeat > 1 else ""
@@ -1610,6 +1646,7 @@ async def cmd_character_remove(message: discord.Message, path: Path, label: str,
         await safe_reply(message, f"usage: `{_QUEUE_SLASH_PATH[label]} remove <index>` (1-based number)")
         return
     entries = read_todo_entries(path)
+    before = entries.copy()
     if not entries:
         await safe_reply(message, f"**{_list_label(path, message)}** is empty; nothing to remove")
         return
@@ -1620,7 +1657,8 @@ async def cmd_character_remove(message: discord.Message, path: Path, label: str,
         )
         return
     removed = entries.pop(index - 1)
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     preview = _fence_preview(removed)
     await safe_reply(
         message,
@@ -1631,11 +1669,13 @@ async def cmd_character_remove(message: discord.Message, path: Path, label: str,
 
 async def cmd_character_pop(message: discord.Message, path: Path) -> None:
     entries = read_todo_entries(path)
+    before = entries.copy()
     if not entries:
         await safe_reply(message, f"**{_list_label(path, message)}** is empty; nothing to pop")
         return
     removed = entries.pop()
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     preview = _fence_preview(removed)
     await safe_reply(
         message,
@@ -1997,6 +2037,8 @@ async def cmd_queue(message: discord.Message) -> None:
     u1 = read_todo_entries(TODO_UNDESIRED_FILE)
     raw_pairs = max(len(p1), len(c1), len(c2), len(u1))
     eff_pairs, end_idx = _effective_pair_count(p1, c1, c2, u1)
+    if not eff_pairs and end_idx is None:
+        eff_pairs = len(_compute_run_plan()[0])
     fields = []
     footer = None
     fields.append((_list_label(TODO_PROMPT_FILE, message), f'`{len(p1)}`', True))
@@ -2007,7 +2049,7 @@ async def cmd_queue(message: discord.Message) -> None:
         fields.append(('有效組數（至 `end`）', f'**{eff_pairs}** / {raw_pairs}', False))
         fields.append(('⏹ 停止標記', f'主提示詞佇列第 #{end_idx + 1} 筆，到這裡停止', False))
     else:
-        fields.append(('組數（最大）', f'**{raw_pairs}**', False))
+        fields.append(('組數（最大）', f'**{eff_pairs}**', False))
     if eff_pairs == 0:
         footer = '佇列為空，背景程式會使用預設值或略過'
     await safe_reply(message, embed=_reply_card.card("📋 待辦佇列", status="ok" if eff_pairs else "idle", fields=fields, footer=footer))
@@ -2075,6 +2117,8 @@ async def cmd_eta(message: discord.Message) -> None:
     c2 = read_todo_entries(TODO_FILE_2)
     u1 = read_todo_entries(TODO_UNDESIRED_FILE)
     pairs, end_idx = _effective_pair_count(p1, c1, c2, u1)
+    if not pairs and end_idx is None:
+        pairs = len(_compute_run_plan()[0])
     if pairs == 0:
         if end_idx == 0:
             await safe_reply(
@@ -2861,7 +2905,9 @@ async def cmd_preview(message: discord.Message) -> None:
     todo_p = read_todo_entries(TODO_PROMPT_FILE)
     todo_1 = read_todo_entries(TODO_FILE_1)
     todo_2 = read_todo_entries(TODO_FILE_2)
-    if not (todo_p or todo_1 or todo_2 or _fallback_text(PROMPT_FILE)
+    todo_u = read_todo_entries(TODO_UNDESIRED_FILE)
+    negative = todo_u[0] if todo_u else _fallback_text(UNDESIRED_FILE)
+    if not (todo_p or todo_1 or todo_2 or negative or _fallback_text(PROMPT_FILE)
             or _fallback_text(CHARACTER1_FILE)
             or _fallback_text(CHARACTER2_FILE)):
         # 真實佇列全空**且**連一個 fallback 都沒有內容才是真的沒東西可預覽。
@@ -2913,6 +2959,7 @@ async def cmd_preview(message: discord.Message) -> None:
         f"{_shorten(c1_head)}\n\n"
         f"character 2  ← {c2_src}\n"
         f"{_shorten(c2_head)}"
+        f"\n\nnegative prompt\n{_shorten(negative)}"
     )
     safe = _fence_escape(body)
     await safe_reply(message, f"**next pair to be run:**\n```\n{safe}\n```")
@@ -2953,6 +3000,8 @@ def _compute_run_plan() -> tuple[list[tuple[str, str, str, str]], dict]:
         u, fb["undesired"] = [t], True
     # 配對改呼叫共用的 pair_todos（單一來源）：短清單重複最後一筆 padding、空清單
     # 變空字串、全空回 []，與舊 inline fill/zip 逐字等價（含全空 → ([], fb)）。
+    if c2 and not fb["char2"] and len(c2) < max(len(p), len(c1), len(u)):
+        c2 = [*c2, _fallback_text(CHARACTER2_FILE)]
     pairs = _queue_consume.pair_todos(p, c1, c2, u)
     return pairs, fb
 
@@ -2979,7 +3028,7 @@ async def cmd_plan(message: discord.Message, payload: str) -> None:
     # `end` is located over ALL pairs, not inside the capped listing loop: with
     # the marker past the cap, a loop that stops at the cap never reaches it and
     # the header would count every pair after `end` as well.
-    end_at = _end_marker_index([pair[0] for pair in pairs])
+    end_at = None if fb.get("prompt") else _end_marker_index([pair[0] for pair in pairs])
     stopped_at = end_at + 1 if end_at is not None else None
     effective = end_at if end_at is not None else len(pairs)
     rows: list[str] = []
@@ -3032,6 +3081,7 @@ async def cmd_move(message: discord.Message, payload: str) -> None:
         await safe_reply(message, "position must be `top` or `bottom`")
         return
     entries = read_todo_entries(path)
+    before = entries.copy()
     if not entries:
         await safe_reply(message, f"**{_list_label(path, message)}** is empty")
         return
@@ -3048,7 +3098,8 @@ async def cmd_move(message: discord.Message, payload: str) -> None:
         entries.insert(0, item)
     else:
         entries.append(item)
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     preview = _fence_preview(item, 100)
     await safe_reply(
         message,
@@ -3075,6 +3126,7 @@ async def cmd_swap(message: discord.Message, payload: str) -> None:
         await safe_reply(message, "indices must be integers")
         return
     entries = read_todo_entries(path)
+    before = entries.copy()
     if not entries:
         await safe_reply(message, f"**{_list_label(path, message)}** is empty")
         return
@@ -3086,7 +3138,8 @@ async def cmd_swap(message: discord.Message, payload: str) -> None:
         await safe_reply(message, "i == j; nothing to do")
         return
     entries[i - 1], entries[j - 1] = entries[j - 1], entries[i - 1]
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     await safe_reply(message, f"swapped #{i} and #{j} in **{_list_label(path, message)}** ({n} entries)")
 
 
@@ -3104,9 +3157,10 @@ async def cmd_log_clear(message: discord.Message) -> None:
     # doesn't bite us.
     if _webrunner_log_handle and not _webrunner_log_handle.closed:
         try:
-            _webrunner_log_handle.seek(0)
-            _webrunner_log_handle.truncate()
-            _discard_prev_log()
+            with _LOG_PRUNE_LOCK, file_lock(WEBRUNNER_LOG):
+                _webrunner_log_handle.seek(0)
+                _webrunner_log_handle.truncate()
+                _discard_prev_log()
             await safe_reply(message, "已清空 log（透過使用中的 handle）")
             return
         except Exception as error:  # pylint: disable=broad-except
@@ -3115,8 +3169,9 @@ async def cmd_log_clear(message: discord.Message) -> None:
         await safe_reply(message, "log 檔尚不存在")
         return
     try:
-        size = WEBRUNNER_LOG.stat().st_size + _discard_prev_log()
-        WEBRUNNER_LOG.write_text("", encoding="utf-8")
+        with _LOG_PRUNE_LOCK, file_lock(WEBRUNNER_LOG):
+            size = WEBRUNNER_LOG.stat().st_size + _discard_prev_log()
+            WEBRUNNER_LOG.write_text("", encoding="utf-8")
     except OSError as error:
         print(f"cmd_log_clear failed: {error!r}", file=sys.stderr)
         await safe_reply(
@@ -3444,6 +3499,7 @@ async def cmd_duplicate(message: discord.Message, payload: str) -> None:
         await safe_reply(message, f"unknown list `{list_name}`")
         return
     entries = read_todo_entries(path)
+    before = entries.copy()
     if not entries:
         await safe_reply(message, f"**{_list_label(path, message)}** is empty")
         return
@@ -3453,7 +3509,8 @@ async def cmd_duplicate(message: discord.Message, payload: str) -> None:
     item = entries[idx - 1]
     for _ in range(n):
         entries.insert(idx, item)
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     await safe_reply(
         message,
         f"duplicated entry #{idx} of **{_list_label(path, message)}** ×{n} "
@@ -3471,11 +3528,13 @@ async def cmd_shuffle(message: discord.Message, payload: str) -> None:
         await safe_reply(message, f"unknown list `{list_name}`")
         return
     entries = read_todo_entries(path)
+    before = entries.copy()
     if len(entries) < 2:
         await safe_reply(message, f"**{_list_label(path, message)}** has < 2 entries; nothing to shuffle")
         return
     random.shuffle(entries)
-    write_todo_entries(path, entries)
+    if not await write_todo_edit(message, path, before, entries):
+        return
     # 洗牌保留空白列的「數量」，但會改變它們落在第幾對。角色2 佇列的空白列是
     # 「這一對不要 Character 2」的位置標記，所以要講一聲——不擋，使用者本來就是
     # 要打亂順序，只是別讓標記位移變成意外。
@@ -3541,6 +3600,7 @@ async def cmd_dedupe(message: discord.Message, payload: str) -> None:
         await safe_reply(message, f"unknown list `{list_name}` (prompt / char1 / char2 / negp)")
         return
     entries = read_todo_entries(path)
+    before = entries.copy()
     blanks = sum(1 for e in entries if not e.strip())
     if blanks and path == TODO_FILE_2:
         await safe_reply(
@@ -3563,7 +3623,8 @@ async def cmd_dedupe(message: discord.Message, payload: str) -> None:
     if removed == 0:
         await safe_reply(message, f"no duplicates in **{_list_label(path, message)}** ({len(entries)} entries)")
         return
-    write_todo_entries(path, kept)
+    if not await write_todo_edit(message, path, before, kept):
+        return
     plural = "duplicate" if removed == 1 else "duplicates"
     await safe_reply(
         message,
@@ -7239,10 +7300,8 @@ def _dorossi_queue_read() -> list[dict]:
 
 def _dorossi_queue_write(rows: list[dict]) -> None:
     try:
-        tmp = DOROSSI_QUEUE_FILE.with_suffix(".ndjson.tmp")
         text = "".join(_json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, DOROSSI_QUEUE_FILE)
+        _atomic_write_text(DOROSSI_QUEUE_FILE, text)
     except OSError as error:
         print(f"dorossi queue write failed: {error!r}", file=sys.stderr)
 
@@ -7612,10 +7671,8 @@ def _dorossi_failed_queue_read() -> list[dict]:
 
 def _dorossi_failed_queue_write(rows: list[dict]) -> None:
     try:
-        tmp = DOROSSI_FAILED_QUEUE_FILE.with_suffix(".ndjson.tmp")
         text = "".join(_json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, DOROSSI_FAILED_QUEUE_FILE)
+        _atomic_write_text(DOROSSI_FAILED_QUEUE_FILE, text)
     except OSError as error:
         print(f"dorossi failed queue write failed: {error!r}", file=sys.stderr)
 
@@ -11662,6 +11719,8 @@ async def _dorossi_autoresume_pending_loops() -> None:
     busy = set(_dorossi_loops) | _dorossi_resume_inflight
     targets = [t for t in targets if _dorossi_session_key(t[1], t[2]) not in busy
                and not _dorossi_session_locked(_dorossi_session_key(t[1], t[2]))]
+    _dorossi_autoresume_reported.intersection_update(
+        (uid, sid, ts) for ts, uid, sid, _, _ in targets)
     if not targets:
         return
     targets.sort(key=lambda t: t[0], reverse=True)  # 心跳最新的優先
@@ -12433,6 +12492,8 @@ async def _generate_ensure_server() -> None:
 
     **獨立監督者在跑的話一律讓位**（`/run` 那條路 2026-09-12 就加了，這條漏掉）。
     詳見下面的行內註解：讓位不是丟掉這一筆，而是「不要搶著 spawn」。"""
+    if _webrunner_supervisor_task and not _webrunner_supervisor_task.done():
+        return
     if _webrunner_alive():
         return
     # 獨立監督者在跑的話**一律讓位**。硬走下去的下場不只是「兩套背景程式」：下面
@@ -12510,10 +12571,9 @@ async def _generate_pump() -> None:
         # 寫請求檔（temp + replace，避免 webrunner poll 讀到半寫檔）。
         try:
             require_current_profile(GENERATION_PROFILE)
-            tmp = SINGLE_IMAGE_REQUEST_FILE.with_suffix(".json.tmp")
-            tmp.write_text(_json.dumps({**req.payload, "generation": GENERATION_IDENTITY}, ensure_ascii=False),
-                           encoding="utf-8")
-            os.replace(tmp, SINGLE_IMAGE_REQUEST_FILE)
+            with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+                _atomic_write_text(SINGLE_IMAGE_REQUEST_FILE, _json.dumps(
+                    {**req.payload, "generation": GENERATION_IDENTITY}, ensure_ascii=False))
         except (OSError, ValueError, RuntimeError) as error:
             print(f"generate pump write failed (request_id="
                   f"{req.request_id!r}): {error!r}", file=sys.stderr)
@@ -12587,7 +12647,8 @@ async def _generate_give_up_inflight(request_id: str, fails: int) -> None:
     if _generate_inflight == request_id:
         _generate_inflight = None
     try:
-        SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+        with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+            SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
     except OSError as error:
         # `!r` 而不是 `{error}`：`str(OSError)` 帶完整主機路徑，而這行會進
         # discord_bot.log，也就是 `/log tail` 的出口。
@@ -12926,7 +12987,8 @@ def _sweep_stale_inflight_serve(*, now: float | None = None) -> str | None:
               file=sys.stderr)
         _generate_inflight = None
         try:
-            SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+            with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+                SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
         except OSError:
             pass
         _schedule_coro(_generate_pump(), label="generate-watchdog-pump")
@@ -12957,7 +13019,8 @@ def _sweep_stale_inflight_serve(*, now: float | None = None) -> str | None:
     _single_image_pending.pop(rid, None)
     _generate_inflight = None
     try:
-        SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+        with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+            SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
     except OSError as error:
         print(f"generate watchdog: request file unlink failed: {error!r}",
               file=sys.stderr)
@@ -13018,7 +13081,8 @@ def _sweep_stale_single_image_state() -> None:
         if _generate_inflight is None and SINGLE_IMAGE_REQUEST_FILE.exists():
             mtime = SINGLE_IMAGE_REQUEST_FILE.stat().st_mtime
             if now - mtime > _SINGLE_IMAGE_PENDING_TTL_SEC:
-                SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+                with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+                    SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
                 print("swept stranded single_image_request.json (no serve "
                       f"within {_SINGLE_IMAGE_PENDING_TTL_SEC}s)", file=sys.stderr)
     except OSError as error:
@@ -13270,6 +13334,8 @@ async def _spawn_oneshot_webrunner() -> None:
         # A previous `/stop` may have left the flag set; a one-shot is an explicit
         # user action, so clear it (mirrors cmd_run's reset-on-explicit-start),
         # then sweep any stale instance / Chrome before spawning.
+        if _webrunner_alive() or (_webrunner_supervisor_task and not _webrunner_supervisor_task.done()):
+            return
         _webrunner_stop_requested = False
         await _terminate_all_webrunner_instances(_webrunner_proc, _active_pid())
         _webrunner_proc = None
@@ -14000,7 +14066,8 @@ async def mcmd_abort(message: discord.Message, rest: str = "") -> None:
         _generate_inflight = None
         _single_image_pending.pop(aborted_rid, None)
         try:
-            SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+            with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+                SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -14515,8 +14582,10 @@ async def _cmd_push_default(message: discord.Message, source: Path, dest: Path) 
             f"指令逐行加入。")
         return
     entries = read_todo_entries(dest)
+    before = entries.copy()
     entries.append(text)
-    write_todo_entries(dest, entries)
+    if not await write_todo_edit(message, dest, before, entries):
+        return
     await safe_reply(
         message,
         f"copied **{src_label}** ({len(text)} chars) to "
@@ -14533,6 +14602,7 @@ async def cmd_tp_end(message: discord.Message) -> None:
     when its pair loop reaches it (this pair + all later pairs skipped),
     then finishes cleanly. Idempotent-ish: warns if one already exists."""
     entries = read_todo_entries(TODO_PROMPT_FILE)
+    before = entries.copy()
     existing = _end_marker_index(entries)
     if existing is not None:
         await safe_reply(
@@ -14543,7 +14613,8 @@ async def cmd_tp_end(message: discord.Message) -> None:
         )
         return
     entries.append(END_SENTINEL)
-    write_todo_entries(TODO_PROMPT_FILE, entries)
+    if not await write_todo_edit(message, TODO_PROMPT_FILE, before, entries):
+        return
     await safe_reply(
         message,
         f"added `end` stop-marker at entry #{len(entries)} of "
@@ -14583,6 +14654,7 @@ async def cmd_tp_insert(message: discord.Message, rest: str) -> None:
         await safe_reply(message, "nothing to insert (empty text)")
         return
     entries = read_todo_entries(TODO_PROMPT_FILE)
+    before = entries.copy()
     if index < 1 or index > len(entries) + 1:
         await safe_reply(
             message,
@@ -14591,7 +14663,8 @@ async def cmd_tp_insert(message: discord.Message, rest: str) -> None:
         )
         return
     entries[index - 1:index - 1] = pieces
-    write_todo_entries(TODO_PROMPT_FILE, entries)
+    if not await write_todo_edit(message, TODO_PROMPT_FILE, before, entries):
+        return
     preview = _fence_preview("\n".join(pieces))
     where = (f"#{index}" if len(pieces) == 1
              else f"#{index}–#{index + len(pieces) - 1} ({len(pieces)} entries)")
@@ -14605,6 +14678,7 @@ async def cmd_tp_insert(message: discord.Message, rest: str) -> None:
 async def cmd_tp_unend(message: discord.Message) -> None:
     """Remove every `end` stop-marker from todo_prompt.md (resume the queue)."""
     entries = read_todo_entries(TODO_PROMPT_FILE)
+    before = entries.copy()
     kept = [e for e in entries if not _is_end_marker(e)]
     removed = len(entries) - len(kept)
     if removed == 0:
@@ -14613,7 +14687,8 @@ async def cmd_tp_unend(message: discord.Message) -> None:
             f"no `end` marker in **{_list_label(TODO_PROMPT_FILE, message)}** — nothing to remove"
         )
         return
-    write_todo_entries(TODO_PROMPT_FILE, kept)
+    if not await write_todo_edit(message, TODO_PROMPT_FILE, before, kept):
+        return
     plural = "marker" if removed == 1 else "markers"
     await safe_reply(
         message,
@@ -14732,7 +14807,11 @@ def _save_pid(pid: int) -> None:
     # 原子寫入：這個檔**跨行程被讀**（`dashboard_server.py` 與
     # `verify_browser.py` 都讀它），半寫入會被讀成另一個 pid 或空字串，而讀到的
     # 人不會知道自己讀錯了——正是那條硬規則在防的「靜默錯誤結果」。
-    _atomic_write_text(WEBRUNNER_PID_FILE, str(pid))
+    try:
+        with file_lock(WEBRUNNER_PID_FILE):
+            _atomic_write_text(WEBRUNNER_PID_FILE, str(pid))
+    except OSError as error:
+        print(f"webrunner pid publication failed: {error!r}", file=sys.stderr)
 
 
 def _load_pid() -> tuple[int | None, bool]:
@@ -14800,28 +14879,28 @@ def _load_pid() -> tuple[int | None, bool]:
     if not WEBRUNNER_PID_FILE.exists():
         return None, True
     try:
-        pid = int(WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip())
+        with file_lock(WEBRUNNER_PID_FILE):
+            pid = int(WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip())
+            if _pid_alive(pid):
+                return pid, True
+            try:
+                WEBRUNNER_PID_FILE.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"could not clear the webrunner pid file ({type(error).__name__})",
+                      file=sys.stderr)
+            return None, True
     except FileNotFoundError:
-        return None, True                # 剛好在這一瞬間被刪掉，等同不存在
+        return None, True
     except (ValueError, OSError) as error:
-        # 這裡**刻意不刪檔**——見 docstring。內容可能是別人有效的訊號。
         print(f"webrunner pid file unreadable ({type(error).__name__}); "
               f"leaving it alone", file=sys.stderr)
         return None, False
-    if _pid_alive(pid):
-        return pid, True
-    _clear_pid()
-    return None, True
 
 
 def _clear_pid() -> None:
-    """刪掉存活訊號。權限不足之類的失敗只記 stderr，不得往上炸——這個函式被
-    十幾處收尾路徑（`finally` / 例外處理）呼叫，在那裡拋例外只會蓋掉真正的原因。"""
-    try:
-        WEBRUNNER_PID_FILE.unlink(missing_ok=True)
-    except OSError as error:
-        print(f"could not clear the webrunner pid file "
-              f"({type(error).__name__})", file=sys.stderr)
+    """Remove only a stale record. Another launcher may already own the file."""
+    _load_pid()
+
 
 
 # `_kill_by_pid` 已搬到 _process_control（只被那邊的 sweep 內部使用）。
@@ -15002,9 +15081,7 @@ def _log_age_prune_targets() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
             (WEBRUNNER_LOG, _CHROMEDRIVER_LOG, _CHROMEDRIVER_LOG_PREV))
 
 
-# 本行程的批次記錄檔與定時清理之間的鎖。持有者只有兩個：清理執行緒（清的那幾毫秒到
-# 幾百毫秒）與 `_spawn_webrunner`（輪替＋起行程）。spawn 在事件迴圈上拿它，所以要有
-# 上限：等不到就照樣 spawn（輪替本來就有「改名失敗退成複製」那條路），只在 stderr 留一行。
+# 清理、手動清空與啟動輪替共用鎖。超時時保留原檔並取消此次啟動。
 _LOG_PRUNE_LOCK = threading.Lock()
 _LOG_PRUNE_SPAWN_WAIT_SEC = 5.0
 _LOG_PRUNE_THREAD_WAIT_SEC = 30.0
@@ -15060,11 +15137,6 @@ def _prune_logs_by_age_blocking(retention_sec: float, *,
                   file=sys.stderr)
 
     locked, when_no_batch = _log_age_prune_targets()
-    try:
-        no_batch = no_batch_on_loop and _no_batch_processes()
-    except Exception as error:  # pylint: disable=broad-except
-        print(f"log age prune: batch scan failed: {error!r}", file=sys.stderr)
-        no_batch = False
     if not _LOG_PRUNE_LOCK.acquire(timeout=_LOG_PRUNE_THREAD_WAIT_SEC):
         print("log age prune: lock busy, batch logs skipped this round",
               file=sys.stderr)
@@ -15074,6 +15146,11 @@ def _prune_logs_by_age_blocking(retention_sec: float, *,
             prune(path)
         # 掃描是在鎖外做的（全機掃描要幾百毫秒，不該讓 spawn 等那麼久）；拿到鎖之後
         # spawn 已經被擋在外面，所以只要本行程的批次此刻還沒起來，判定就還成立。
+        try:
+            no_batch = no_batch_on_loop and not _own_batch_running() and _no_batch_processes()
+        except Exception as error:  # pylint: disable=broad-except
+            print(f"log age prune: batch scan failed: {error!r}", file=sys.stderr)
+            no_batch = False
         if no_batch and not _own_batch_running():
             for path in when_no_batch:
                 prune(path)
@@ -15215,14 +15292,18 @@ def _spawn_webrunner(*,
     # 卡住）就照樣 spawn：能起批次比那一小時的清理重要。
     prune_lock_held = _LOG_PRUNE_LOCK.acquire(timeout=_LOG_PRUNE_SPAWN_WAIT_SEC)
     if not prune_lock_held:
-        print("_spawn_webrunner: log prune lock busy; spawning anyway",
-              file=sys.stderr)
+        print("_spawn_webrunner: log prune lock busy", file=sys.stderr)
+        return False, "記錄檔清理中，請稍後再試。"
     try:
         if _webrunner_log_handle and not _webrunner_log_handle.closed:
             _webrunner_log_handle.close()
-        _rotate_webrunner_log()
-        WEBRUNNER_LOG.write_text("", encoding="utf-8")
-        _webrunner_log_handle = open(WEBRUNNER_LOG, "a", encoding="utf-8", buffering=1)
+            _webrunner_log_handle = None
+        try:
+            with file_lock(WEBRUNNER_LOG):
+                _rotate_webrunner_log()
+                WEBRUNNER_LOG.write_text("", encoding="utf-8")
+        except TimeoutError:
+            return False, "記錄檔仍在使用，請稍後再試。"
         # webrunner.log is wiped above (per-run); the append-only ndjson logs would
         # otherwise grow forever, so trim them to a recent tail here. After trimming
         # events.ndjson, advance _event_offset to the new size so the watcher reads
@@ -15278,6 +15359,7 @@ def _spawn_webrunner(*,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                 MODELS_ENV: _json.dumps(GENERATION_MODELS),
                  "WEBRUNNER_GENERATION_IDENTITY": GENERATION_IDENTITY},
         )
         # 批次執行中的 `webrunner.log` 由抽水執行緒自己依時間清（`RetainedLog`，與它的
@@ -15954,10 +16036,11 @@ async def _watch_webrunner(channel, *, adopted: bool = False) -> None:
             # 重生只會看到同一個對話框，而且每輪重跑一次登入 ＋ setup。
             if webrunner_exit_needs_human(rc):
                 try:
+                    reason = ("生成設定已變更或無法讀取，請確認設定並重新啟動。"
+                              if rc == RC_PROFILE_CHANGED else
+                              "目前無法繼續，需要你先到瀏覽器處理帳號相關事項，處理完再用 `/run` 接續。")
                     await channel.send(
-                        f"{_alert_prefix()}⛔ 產圖已自動停止：目前無法繼續，"
-                        f"需要你先到瀏覽器處理帳號相關事項，處理完再用 `/run` "
-                        f"接續。佇列與進度都保留著。",
+                        f"{_alert_prefix()}⛔ 產圖已自動停止：{reason}佇列與進度都保留著。",
                         allowed_mentions=_alert_mentions())
                 except Exception as error:  # pylint: disable=broad-except
                     print(f"blocked notice send failed: {error!r}",
@@ -16073,14 +16156,18 @@ async def _watch_webrunner(channel, *, adopted: bool = False) -> None:
             # 取得 Chrome 槽再 respawn（同 Case A：驗證在跑時不開第二個 stack）。
             # 已授權批次的延續 → 等驗證讓出，不 timeout 放棄；每輪檢查 stop 旗標，
             # `/stop` 期間回 False → 退出 supervisor、不 spawn。
+            launchers, complete = await _launcher_scan()
+            if launchers or not complete:
+                await channel.send("監督者已在執行或無法確認狀態，暫停自動重啟。")
+                return
             if not await _acquire_chrome_slot_for_respawn("webrunner-respawn"):
                 return
             try:
+                if _webrunner_stop_requested or _webrunner_alive():
+                    return
                 _webrunner_proc = None
                 _webrunner_pid = None
                 _webrunner_variant = None
-                _clear_pid()
-                # 監督者重生的是**同一個批次**，不帶單張伺服器旗標（預設值）。
                 ok, status = _spawn_webrunner()
             finally:
                 _release_chrome_slot()
@@ -16170,7 +16257,7 @@ async def _do_webrunner_run(channel) -> None:
     #    untouched on a bad invocation.
     plan_pairs, _plan_fb = _compute_run_plan()
     _end_at = next((i for i, pr in enumerate(plan_pairs)
-                    if _is_end_marker(pr[0])), None)
+                    if not (_plan_fb and _plan_fb.get("prompt")) and _is_end_marker(pr[0])), None)
     _effective = _end_at if _end_at is not None else len(plan_pairs)
     if _effective == 0:
         if _end_at == 0:
@@ -16849,7 +16936,8 @@ async def cmd_stop(message: discord.Message) -> None:
     if inflight_rid is not None:
         _single_image_pending.pop(inflight_rid, None)
     try:
-        SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+        with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+            SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -17012,7 +17100,12 @@ async def _launcher_start(message: discord.Message) -> None:
             "目前已經有批次在執行，先用 `/stop` 停下來再啟動獨立監督者。")
         return
 
-    argv = [sys.executable, "-u", str(LAUNCHER_SCRIPT)]
+    if _webrunner_supervisor_task and not _webrunner_supervisor_task.done():
+        await safe_reply(message, "目前已有批次監督工作，請先停止再啟動。")
+        return
+    require_current_profile(GENERATION_PROFILE)
+    argv = [sys.executable, "-u", str(LAUNCHER_SCRIPT),
+            *GENERATION_PROFILE.launcher_args(GENERATION_MODELS)]
     if not await asyncio.to_thread(
             spawn_detached, argv, cwd=str(PROJECT_ROOT)):
         await safe_reply(message, "啟動失敗，請查看 log。")
@@ -17155,9 +17248,10 @@ async def cmd_pause(message: discord.Message, payload: str = "") -> None:
         marker = {"mode": "after_pairs", "remaining": n, "ts": time.time()}
         reply = f"⏸️ 已設定再跑 {n} 個 pair 後暫停。"
     try:
-        _atomic_write_text(
-            WEBRUNNER_PAUSE_FILE,
-            _json.dumps(marker, ensure_ascii=False), encoding="utf-8")
+        async with async_file_lock(WEBRUNNER_PAUSE_FILE):
+            _atomic_write_text(
+                WEBRUNNER_PAUSE_FILE,
+                _json.dumps(marker, ensure_ascii=False), encoding="utf-8")
     except OSError as error:
         print(f"cmd_pause failed: {error!r}", file=sys.stderr)
         await safe_reply(message, _owner_error(
@@ -17171,7 +17265,8 @@ async def cmd_pause(message: discord.Message, payload: str = "") -> None:
 
 async def cmd_resume(message: discord.Message) -> None:
     try:
-        WEBRUNNER_PAUSE_FILE.unlink(missing_ok=True)
+        async with async_file_lock(WEBRUNNER_PAUSE_FILE):
+            WEBRUNNER_PAUSE_FILE.unlink(missing_ok=True)
     except OSError as error:
         print(f"cmd_resume failed: {error!r}", file=sys.stderr)
         await safe_reply(message, _owner_error(
@@ -17816,7 +17911,6 @@ async def cmd_probe_status(message: discord.Message) -> None:
     fg_music = presence_probe.probe_foreground_music()
     game = presence_probe.probe_game_process()
     whitelist = presence_probe.loaded_game_whitelist()
-    claude = presence_probe.probe_claude_code()
     signals = await presence_probe.probe_signals_async()
     bot_final = presence_probe.bot_activity_from_signals(signals)
     rpc_final = presence_probe.rpc_activity_from_signals(signals)
@@ -17880,20 +17974,20 @@ async def cmd_probe_status(message: discord.Message) -> None:
         lines.append(f"- ⭐ priority 遊戲在跑: `{priority_game}`（會蓋過音樂偵測）")
     lines.append(f"- 命中的遊戲: {f'✅ `{game}`' if game else '❌ none'}")
     lines.append("")
-    lines.append("__AI 工具偵測（最低優先 fallback）__")
-    lines.append(f"- 在跑: {'✅ `AI 工具`' if claude else '❌ none'}")
+    lines.append("__AI 工具偵測__")
+    lines.append(f"- 在跑: {'✅ `AI 工具`' if presence_probe.ai_activity_from_signals(signals) else '❌ none'}")
     lines.append("")
     lines.append("__最終結果（兩套優先序）__")
-    # Mask the resolved name when the AI fallback won — its display name can be
-    # a backend product name that must not reach Discord.
-    def _safe_final_name(final: dict) -> str:
-        return "AI 工具" if final.get("kind") == "claude" else str(final.get("name"))
+    def _safe_final(final: dict) -> str:
+        if final.get("kind") in presence_probe.AI_TOOLS:
+            return "`AI 工具`"
+        return f"`{final['kind']}` → `{final.get('name')}`"
     if bot_final:
-        lines.append(f"- bot 鏡像（遊戲>核准串流音樂>AI）: ✅ `{bot_final['kind']}` → `{_safe_final_name(bot_final)}`")
+        lines.append(f"- bot 鏡像（遊戲>核准串流音樂>AI）: ✅ {_safe_final(bot_final)}")
     else:
         lines.append("- bot 鏡像: ❌ `None`（維持 online 但不顯示 activity）")
     if rpc_final:
-        lines.append(f"- RPC 你帳號（AI>遊戲>音樂）: ✅ `{rpc_final['kind']}` → `{_safe_final_name(rpc_final)}`")
+        lines.append(f"- RPC 你帳號（AI>遊戲>音樂）: ✅ {_safe_final(rpc_final)}")
     else:
         lines.append("- RPC 你帳號: ❌ `None`")
     lines.append("")
@@ -17901,7 +17995,7 @@ async def cmd_probe_status(message: discord.Message) -> None:
     if discord_rpc is None:
         lines.append("- ❌ 模組未載入")
     else:
-        rpc_cfg = discord_rpc.load_rpc_config()
+        rpc_cfg = await asyncio.to_thread(discord_rpc.load_rpc_config)
         if not rpc_cfg["enabled"]:
             lines.append("- ⚪ `enabled=false`（RPC 未啟用）")
         elif not rpc_cfg["client_id"]:
@@ -17922,7 +18016,7 @@ async def cmd_probe_status(message: discord.Message) -> None:
         # 顯示正常，所以這裡再從別人看得到的那一側對一次答案。
         expect = (rpc_final is not None
                   and _rpc_last_result in ("ok", "unchanged"))
-        broadcast = _rpc_broadcast_state(expect)
+        broadcast = _rpc_broadcast_state(expect, rpc_cfg)
         state = (broadcast or {}).get("state")
         if state == "broadcast" and broadcast.get("index") == 0:
             lines.append("- 對外廣播: ✅ 別人真的看得到這張活動卡片")
@@ -18091,7 +18185,7 @@ async def cmd_kill(message: discord.Message, payload: str) -> None:
         await safe_reply(message, "找不到 `psutil`，無法關閉行程")
         return
     own_pid = os.getpid()
-    terminated: list[int] = []
+    terminated: dict[int, object] = {}
     errors: list[str] = []
     # 有沒有一個**正在跑**的行程，名字剛好等於使用者原本打的那個字（也就是它自己
     # 就沒有副檔名，補上 `.exe` 之後才對不上）。只拿來把「查無此行程」那句話講對，
@@ -18133,7 +18227,7 @@ async def cmd_kill(message: discord.Message, payload: str) -> None:
                 continue
             try:
                 proc.terminate()
-                terminated.append(pid)
+                terminated[pid] = proc
             except (psutil.NoSuchProcess, psutil.AccessDenied) as error:
                 errors.append(f"pid {pid}：{type(error).__name__}")
     except Exception as error:  # pylint: disable=broad-except
@@ -18155,10 +18249,11 @@ async def cmd_kill(message: discord.Message, payload: str) -> None:
         return
     await asyncio.sleep(1.5)
     forced: list[int] = []
-    for pid in terminated:
+    for pid, original in terminated.items():
         try:
             p = psutil.Process(pid)
-            if p.is_running():
+            # psutil.Process 的相等比較包含建立時間，寬限期內重用的 PID 必須跳過。
+            if p == original and p.is_running():
                 p.kill()
                 forced.append(pid)
         except psutil.NoSuchProcess:
@@ -18168,7 +18263,7 @@ async def cmd_kill(message: discord.Message, payload: str) -> None:
     # PID 不得出現在任何送往對話平台的字串（硬性規定），且行程數多時逐筆列出
     # 會衝破 2000 字上限、讓回覆整則失敗（行程其實已經被關掉，狀態與回覆不符）。
     # 明細只進 stderr，回覆一律只給數量。
-    print(f"cmd_kill target={target!r} terminated={terminated} "
+    print(f"cmd_kill target={target!r} terminated={list(terminated)} "
           f"forced={forced} errors={errors}", file=sys.stderr)
     lines = []
     if terminated:
@@ -23316,6 +23411,7 @@ async def cmd_undo(message: discord.Message) -> None:
     if not _UNDO_STACK:
         await safe_reply(message, "nothing to undo — 沒有任何待回復的備份")
         return
+    require_current_profile(GENERATION_PROFILE)
     original, backup = _UNDO_STACK.pop()
     if not backup.exists():
         print(f"undo: backup gone: {backup.name}", file=sys.stderr)
@@ -23337,7 +23433,8 @@ async def cmd_undo(message: discord.Message) -> None:
     if backup_content == _UNDO_SENTINEL_ABSENT:
         # 原檔當初不存在；刪原檔還原「不存在」狀態。
         try:
-            original.unlink(missing_ok=True)
+            with file_lock(TODO_FILE_1):
+                original.unlink(missing_ok=True)
         except OSError as error:
             print(f"undo delete failed: {error!r}", file=sys.stderr)
             await safe_reply(message, _owner_error(
@@ -23351,7 +23448,8 @@ async def cmd_undo(message: discord.Message) -> None:
         )
         return
     try:
-        original.write_text(backup_content, encoding="utf-8")
+        with file_lock(TODO_FILE_1):
+            _atomic_write_text(original, backup_content)
     except OSError as error:
         print(f"undo write-back failed: {error!r}", file=sys.stderr)
         await safe_reply(message, _owner_error(
@@ -23833,7 +23931,7 @@ def _get_rpc_client():
 
 
 async def _apply_rpc_presence(probe) -> None:
-    """把本機 probe 結果（遊戲 / 音樂 / Claude）透過 Discord 本機 IPC 推到
+    """把本機 probe 結果（遊戲 / 音樂 / AI 工具）透過 Discord 本機 IPC 推到
     『使用者自己的帳號』。每個 probe tick 呼叫一次；blocking 的 IPC I/O 用
     asyncio.to_thread 丟到 worker thread，不卡 event loop。
 
@@ -23842,7 +23940,7 @@ async def _apply_rpc_presence(probe) -> None:
     global _rpc_last_key, _rpc_started_at_ms, _rpc_last_result
     if discord_rpc is None:
         return
-    cfg = discord_rpc.load_rpc_config()
+    cfg = await asyncio.to_thread(discord_rpc.load_rpc_config)
     if not cfg["enabled"] or not cfg["client_id"]:
         # 停用中。只有在「剛從開著切到關掉、且還連著」時才需要開 thread 清掉
         # IPC 上殘留的 presence；否則直接 no-op，連 worker thread 都不開。
@@ -23948,7 +24046,7 @@ def _find_target_member():
     return None
 
 
-def _rpc_broadcast_state(expect_activity: bool) -> dict | None:
+def _rpc_broadcast_state(expect_activity: bool, cfg: dict | None = None) -> dict | None:
     """從**別人看得到的那一側**確認本機 RPC 灌上去的活動卡片有沒有真的廣播出去。
 
     判斷不出來時回 `None`（沒有預期活動／找不到成員／沒有 client_id），否則回
@@ -23971,10 +24069,8 @@ def _rpc_broadcast_state(expect_activity: bool) -> dict | None:
     """
     if not expect_activity or discord_rpc is None:
         return None
-    try:
+    if cfg is None:
         cfg = discord_rpc.load_rpc_config()
-    except Exception:  # pylint: disable=broad-except
-        return None
     cid = (cfg.get("client_id") or "").strip()
     if not cid.isdecimal():
         return None
@@ -24077,7 +24173,7 @@ async def _mirror_member_presence(member: discord.Member) -> None:
     """目標使用者 Discord 廣播改變時被呼叫。只更新 _remote_mirrored_activity
     這條來源，最後一律走 _apply_combined_presence 套用（local probe 優先）。"""
     global _remote_mirrored_activity
-    _remote_mirrored_activity = _activity_for_mirror(member.activities)
+    _remote_mirrored_activity = await asyncio.to_thread(_activity_for_mirror, member.activities)
     await _apply_combined_presence()
 
 
@@ -24091,10 +24187,10 @@ async def on_presence_update(before: discord.Member,
 
 async def _presence_probe_loop() -> None:
     """每 PRESENCE_PROBE_INTERVAL_SEC 秒抓一次本機訊號（SMTC 音樂 / 前景視窗
-    / 遊戲 whitelist / Claude），SMTC PowerShell 只跑一次。再用**兩套不同的
+    / 遊戲 whitelist / AI 工具），SMTC 只探測一次。再用**兩套不同的
     優先序**各自組裝：
-      * bot 鏡像：遊戲 > 核准的串流音樂 > Claude（墊底）
-      * RPC（使用者自己帳號）：Claude > 遊戲 > 音樂（嚴格）
+      * bot 鏡像：遊戲 > 核准的串流音樂 > AI 工具（墊底）
+      * RPC（使用者自己帳號）：AI 工具 > 遊戲 > 音樂（嚴格）
     bot 結果寫進 _local_probed_activity 套用；RPC 結果推到本機 IPC。"""
     global _local_probed_activity
     last_logged_key: str | None = None
@@ -24105,7 +24201,7 @@ async def _presence_probe_loop() -> None:
             print(f"presence probe iteration failed: {error!r}",
                   file=sys.stderr)
             signals = {"game": None, "music_strict": None,
-                       "music_any": None, "claude": None}
+                       "music_any": None}
         try:
             bot_probe = presence_probe.bot_activity_from_signals(signals)
             rpc_probe = presence_probe.rpc_activity_from_signals(signals)
@@ -24121,8 +24217,8 @@ async def _presence_probe_loop() -> None:
             new_activity = discord.Activity(
                 type=discord.ActivityType.listening, name=bot_probe["name"]
             )
-        elif bot_probe["kind"] in ("playing", "claude"):
-            # Claude 也走 Game → bot 顯示「Playing Claude Code」。
+        elif bot_probe["kind"] in ("playing", *presence_probe.AI_TOOLS):
+            # AI 工具也顯示為 Playing。
             new_activity = discord.Game(name=bot_probe["name"])
         else:
             new_activity = None
@@ -24142,7 +24238,7 @@ async def _presence_probe_loop() -> None:
         except Exception as error:  # pylint: disable=broad-except
             print(f"presence apply failed in probe loop: {error!r}",
                   file=sys.stderr)
-        # RPC 走自己的優先序（Claude 最高）推到使用者自己帳號。
+        # RPC 走自己的優先序（AI 工具最高）推到使用者自己帳號。
         try:
             await _apply_rpc_presence(rpc_probe)
         except (ConnectionResetError, aiohttp.ClientError) as error:
@@ -24967,81 +25063,29 @@ async def _poll_events_once() -> None:
     if channel is None:
         # 快取還沒就緒 —— 不要推進 offset，否則這批事件會被靜默吞掉。
         return
-    # **刻意用二進位模式讀，逐行自己 decode。**
-    #
-    # 這裡曾經是 `open("r", encoding="utf-8", errors="replace")`，而那讓下面那個
-    # `finally` 在它**唯一存在的理由**上必定失敗：`TextIOWrapper.__next__` 會把
-    # 內部的 `telling` 旗標關掉，只有迭代**跑完**（StopIteration）或再 `seek()`
-    # 才復原，所以迴圈一旦提早離開（`break` / 拋例外），`f.tell()` 自己就丟
-    # `OSError('telling position disabled by next() call')`。實測（CPython
-    # 3.14.4）：文字模式讀 1／3／10 行後 `tell()` 一律丟，二進位模式同樣位置回
-    # 正確的位元組位移。這是 CPython 的既知行為（bpo-37036），官方建議就是
-    # 「要位元組位移就用 `"rb"`」。
-    #
-    # 後果有兩層，兩層都靜默：
-    #
-    # 1. **`finally` 換掉原例外。** 新例外在 `finally` 裡拋出會取代原例外（原的降
-    #    級成 `__context__`），所以逃出去的是 `OSError` 而不是真正的成因，而
-    #    `_event_offset` 一個位元組都沒推進——正是那句註解要防的「同一個壞行被永遠
-    #    重讀」。走得到的路：`_handle_event` 的第一行 `event.get("type")` 在它的
-    #    `try` **外面**，所以事件檔裡一行「解得開但不是 dict」的 JSON（`123` /
-    #    `"x"` / `null`）就會丟 `AttributeError` 逃出來。
-    # 2. **它把 `CancelledError` 換成 `OSError`，於是取消被吞掉。**
-    #    `CancelledError` 是 `BaseException`，`_event_watcher` 的 `except
-    #    Exception` 接不到它；換成 `OSError` 之後就接得到了。實測：cancel 之後
-    #    watcher **繼續跑**（`task.cancelling() == 1` 但永遠不結束），而關機路徑
-    #    （`client.close()` → `asyncio.run` 收尾的 `_cancel_all_tasks` → `gather`）
-    #    會等這個 task 結束——也就是 `/sys restart` 掛住。
-    #
-    # 換成 `"rb"` 一次消掉兩件事：`tell()` 不再被停用，而且回的是**位元組**位移，
-    # 跟上面拿來比較的 `stat().st_size` 同一個單位（文字模式的 `tell()` 回的是不
-    # 透明的 cookie；實測在行邊界上剛好等於位元組位移，但那是巧合不是保證）。
-    #
-    # `errors="replace"` 移到每一行自己的 decode 上，效果不變：壞掉的位元組只毀掉
-    # 那一行的 JSON parse（被下面的 continue 吃掉），不會讓整個迴圈拋
-    # `UnicodeDecodeError`。實測 LF／CRLF／壞位元組／截斷 UTF-8／無結尾換行／
-    # 中文，兩種模式的切割結果完全一致（含正式那份 events.ndjson 逐行比對）。
-    #
-    # ⚠️ **不要把這條推廣成「所有文字模式的 seek 都要改二進位」。** 壞的是
-    # `tell()` 那一側，不是 `seek()`：`_read_events_tail` 對 `st_size` 算出來的任
-    # 意整數做文字模式 `seek()`，實測完全正確（掃過一整行的每一個位元組落點，含
-    # 切在中文字中間的），**不要改它**。
+    # Close before Discord I/O. Advance past a complete record even if its handler fails.
     with EVENTS_FILE.open("rb") as f:
         f.seek(_event_offset)
+        lines = f.readlines(1024 * 1024)
+    cursor = _event_offset
+    for raw in lines:
+        if not raw.endswith(b"\n"):
+            return
+        cursor += len(raw)
+        _event_offset = cursor
         try:
-            for raw in f:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = _json.loads(line)
-                except Exception:  # pylint: disable=broad-except
-                    continue
-                # 非 dict 也解得開（`123` / `"x"` / `null` 都是合法 JSON），而
-                # `_handle_event` 的第一行 `event.get("type")` 在它的 `try` 外面
-                # ——不擋的話那一行會讓整輪輪詢拋例外。`_read_events_tail` 一直都
-                # 有這個檢查，這裡沒有；同一個檔案的兩個讀取端，一個擋一個不擋。
-                if not isinstance(event, dict):
-                    # **只印型別名，不要把那一行的內容印出來。** 這行 stderr 會進
-                    # `discord_bot.log`，而 `/log tail`／`/log errors`／`/log grep`
-                    # 會把那個檔案送進 Discord；中間確實隔著
-                    # `_redact_for_discord`，但那條保證只由一個下游 scrubber 撐著，
-                    # 而它是靠樣式比對的。這一行的內容依定義是「解得開但不是
-                    # dict」的 JSON，最常見的形狀就是一個**裸字串**——而
-                    # `events.ndjson` 是產圖程式寫的，它的字串欄位裝的正是主機路徑。
-                    # 型別名（`int` / `str` / `list` / `NoneType`）已經足夠讓人知道
-                    # 該去翻哪個檔案，而它保證留在本機。（同 `_bot_config` 的
-                    # `_shown()`。）
-                    print("event watcher skipped a non-dict line "
-                          f"({type(event).__name__})", file=sys.stderr)
-                    continue
-                await _handle_event(channel, event)
-        finally:
-            # 即使中途拋例外也要推進 offset，否則同一個壞行會被永遠重讀，
-            # 之後所有事件（character_done / todo_done / single_image_done）
-            # 都再也送不出去。二進位模式讓這一行真的做得到（見上面的長註解）。
-            _event_offset = f.tell()
-    # 迴圈正常跑完才算讀到底；拋例外時 `finally` 仍推進 offset，但這一輪不蓋章。
+            event = _json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            print("event watcher skipped a non-dict line "
+                  f"({type(event).__name__})", file=sys.stderr)
+            continue
+        await _handle_event(channel, event)
+        if _event_offset != cursor:
+            return
+    if cursor < size:
+        return
     _event_poll_caught_up_mono = polled_at
 
 
@@ -25981,6 +26025,8 @@ async def on_message(message: discord.Message) -> None:
             await cmd_find(message, rest)
         elif head == "!help":
             await cmd_help(message, rest)
+        else:
+            del _METRICS_CMD_COUNTS[head]
     except _UndoBackupUnavailable as error:
         # 拒絕寫入不是「內部錯誤」，使用者需要知道的是「這次沒寫進去、為什麼、
         # 怎麼修」。接在泛用 handler **之前**，否則會被吃成一句沒有資訊的
@@ -29606,6 +29652,11 @@ def main(argv: list[str] | None = None) -> int:
         # 專用 rc：讓監督啟動器分辨得出「重試沒有意義」並直接收工，
         # 而不是每 5～300 秒重生一次註定被同一把鎖擋掉的子行程。
         return RC_ALREADY_RUNNING
+    if getattr(lock, "degraded", False):
+        print("bot: single-instance lock unavailable, refusing concurrent state writes", file=sys.stderr)
+        if not _PRESENCE_ONLY:
+            lock.release()
+            return RC_ALREADY_RUNNING
 
     try:
         # 出圖批次的監督權。**這一把在單一實例閘之後、其他事情之前取**：拿不到
@@ -29641,6 +29692,7 @@ def main(argv: list[str] | None = None) -> int:
             # 的人從對話裡完全看不到。按住的鍵同理——留著等於把桌面鎖住。
             if not _PRESENCE_ONLY:
                 try:
+                    _gui.shell_stop_all()
                     stopped = _gui.job_stop_all()
                     if stopped:
                         print(f"main: stopped {stopped} background job(s) on exit",

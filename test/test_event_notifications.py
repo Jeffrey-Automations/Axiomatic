@@ -1380,3 +1380,29 @@ def test_the_events_reader_uses_binary_mode():
         "文字模式下 `finally` 的 `f.tell()` 會在它唯一存在的理由上失敗")
     assert "b" not in (modes["_read_events_tail"] or ""), (
         "`_read_events_tail` 被改成二進位了——它不需要改（見 docstring）")
+
+
+def test_poll_retries_an_incomplete_record_and_closes_before_await(tmp_path, monkeypatch):
+    events = tmp_path / "events.ndjson"
+    events.write_bytes(b'{"i":1}\n{"i":')
+    seen = []
+
+    async def handle(_channel, event):
+        seen.append(event["i"])
+        if event["i"] == 2:
+            events.replace(tmp_path / "rotated.ndjson")
+            events.write_bytes(b'{"i":3}\n')
+            b._event_offset = 0
+
+    monkeypatch.setattr(b, "EVENTS_FILE", events)
+    monkeypatch.setattr(b, "_event_offset", 0)
+    monkeypatch.setattr(b, "client", _FakeClient(FakeChannel()))
+    monkeypatch.setattr(b, "_handle_event", handle)
+    asyncio.run(b._poll_events_once())
+    assert seen == [1] and b._event_offset == len(b'{"i":1}\n')
+    with events.open("ab") as stream:
+        stream.write(b'2}\n')
+    asyncio.run(b._poll_events_once())
+    assert b._event_offset == 0
+    asyncio.run(b._poll_events_once())
+    assert seen == [1, 2, 3]

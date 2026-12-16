@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from _process_job import create_subprocess_exec as _spawn_backend
+from _process_job import create_subprocess_exec as _spawn_backend, send_stdin
 import json
 import os
 import re
@@ -290,20 +290,16 @@ async def via_gemini(prompt: str, session_id: str | None, *, on_text=None,
             kill_child_process_tree(proc, raise_backend_error=True)
         except ProcessLookupError:
             pass   # exited between the returncode check and the kill
-    try:
-        proc.stdin.write(stdin_message(wire))
-        await proc.stdin.drain()
-        proc.stdin.close()
-    except (BrokenPipeError, ConnectionResetError, OSError) as error:
-        # An aborted (killed) child, or one that died at start-up: the run below
-        # reads EOF and reports the failure; the pipe error itself goes to stderr.
-        print(f"[dorossi] agy stdin failed: {error!r}", file=sys.stderr)
+    input_task = asyncio.create_task(
+        send_stdin(proc.stdin, stdin_message(wire), "agy"))
     stderr_task = asyncio.create_task(drain(proc.stderr))
     state = GeminiStreamState(session_id)
     clock = clock_factory() if clock_factory else None
     now = clock.now if clock else asyncio.get_running_loop().time
     deadline = now() + hard_limit
     try:
+        # 已緩衝的回覆可能讀到 EOF 都不讓出事件迴圈，先讓輸入工作起跑。
+        await asyncio.sleep(0)
         while True:
             left = deadline - now()
             timeout = (min(left, silence_limit) if silence_limit and not state.tool_active
@@ -334,6 +330,8 @@ async def via_gemini(prompt: str, session_id: str | None, *, on_text=None,
                 pass
         if reap:
             await reap(proc)
+        input_task.cancel()
+        await asyncio.gather(input_task, return_exceptions=True)
         stderr = (await drain_stderr(stderr_task) if drain_stderr
                   else await _bounded_stderr(stderr_task))
     info = gemini_round_info(state.usage, state.model or model, previous_usage,

@@ -1,34 +1,9 @@
-"""Cross-run resume checkpoint for the webrunners.
+"""Per-profile recovery state for queue rows.
 
-When a batch is interrupted mid-character (`!stop`, crash, Chrome respawn),
-the four todo files are NOT popped (the pop only fires on a near-complete
-character), so the first pending pair on the next run is exactly the one that
-was in progress. Without help the next run allocates a fresh numbered output
-folder (`<name>_2`) and regenerates that character from image 1, throwing away
-the partial progress already on disk.
-
-This module persists a tiny JSON checkpoint of the *currently in-progress*
-pair so the next run can recognise "same first pair" and resume into the same
-output folder, generating only the images still missing.
-
-Design notes:
-
-- File-only state (per CLAUDE.md module boundaries the bot and webrunner never
-  import each other; this passive helper is imported by both webrunner
-  variants — that is allowed). `webrunner_progress.json` is gitignored like
-  `webrunner.pid`.
-- Written ONCE at each character's start with the full pair identity (so an
-  edited queue does NOT falsely resume), the chosen output folder name, and
-  the target count. Never updated mid-character — the output folder itself is
-  the source of truth for "how many done so far".
-- Cleared the moment a character is popped (completed). That clear is what
-  makes adjacent identical prompts safe: otherwise a just-finished pair could
-  masquerade as the next pair's in-progress checkpoint.
-- Every function swallows its own I/O / parse errors and degrades to "no
-  resume" — a corrupt checkpoint must never crash or stall a run.
-
-Keep this the single source of truth for both `webrunner_je_only.py` and
-`webrunner_je_only.py`; do not fork the logic back into the webrunners.
+The active checkpoint retains its legacy fields for the dashboard. The
+optional retained list holds other unfinished rows indexed by queue position.
+During a pop the checkpoint is replaced with a replay record. Its before and
+after hashes distinguish rows already consumed from writes still pending.
 """
 from __future__ import annotations
 
@@ -38,8 +13,15 @@ import re
 import sys
 from pathlib import Path
 
+try:
+    from _shared_files import atomic_text
+    from _generation_config import GENERATION_PROFILE
+except ImportError:
+    from ._shared_files import atomic_text
+    from ._generation_config import GENERATION_PROFILE
+
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-PROGRESS_FILE = _PROJECT_ROOT / "webrunner_progress.json"
+PROGRESS_FILE = _PROJECT_ROOT / GENERATION_PROFILE.state_name("webrunner_progress.json")
 # Sibling temp written then `os.replace`d onto PROGRESS_FILE — atomic on
 # Windows/POSIX when on the same filesystem (it is: same dir, repo root).
 # A sudden kill mid-write can therefore never leave a truncated / 0-byte
@@ -66,19 +48,11 @@ def atomic_write_text(path: Path, text: str) -> bool:
     檔案一律走這條——半寫入的檔案不會讓讀取端崩潰，而是**讀成別的內容**，那種
     錯誤沒有人看得出來。
     """
-    tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_text(path, text)
         return True
     except OSError as error:
-        print(f"atomic_write_text({path.name}) failed: {error!r}",
-              file=sys.stderr)
-        # 清掉殘留的 .tmp（os.replace 成功會自動移除，失敗才需要善後）。
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        print(f"atomic_write_text({path.name}) failed: {error!r}", file=sys.stderr)
         return False
 
 
@@ -91,11 +65,29 @@ def _atomic_write(payload: dict) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
+def checkpoints() -> dict[int, dict]:
+    """Queue positions include failed rows. Legacy single checkpoints belong to row 0."""
+    progress = read_progress()
+    if not progress or "committing" in progress:
+        return {}
+    retained = progress.pop("retained", [])
+    records = retained if isinstance(retained, list) else []
+    result = {}
+    for item in [*records, progress]:
+        if isinstance(item, dict):
+            position = item.get("position", 0)
+            if type(position) is int and position >= 0:
+                result[position] = item
+    return result
+
+
 def write_progress(prompt: str, char1: str, char2: str, undesired: str,
-                   folder: str, target: int, *, generation: str | None = None) -> None:
-    """Record the in-progress pair at character start. `saved` starts at 0 and
-    is bumped live by `update_saved`. Best-effort; never raises."""
-    _atomic_write({
+                   folder: str, target: int, *, generation: str | None = None,
+                   saved: int = 0, position: int = 0) -> None:
+    """Keep earlier failed rows and any later interrupted rows across restarts."""
+    records = checkpoints()
+    records.pop(position, None)
+    current = {
         "prompt": prompt,
         "char1": char1,
         "char2": char2,
@@ -103,8 +95,27 @@ def write_progress(prompt: str, char1: str, char2: str, undesired: str,
         "generation": generation,
         "folder": folder,
         "target": target,
-        "saved": 0,
-    })
+        "saved": saved,
+    }
+    if position:
+        current["position"] = position
+    if records:
+        current["retained"] = list(records.values())
+    _atomic_write(current)
+
+
+def after_pop(position: int) -> dict | None:
+    records = checkpoints()
+    records.pop(position, None)
+    if not records:
+        return None
+    for index, item in records.items():
+        if index > position:
+            item["position"] = index - 1
+    first = records.pop(min(records))
+    if records:
+        first["retained"] = list(records.values())
+    return first
 
 
 def update_saved(count: int) -> None:
@@ -298,6 +309,10 @@ def diagnose_mismatch(progress: dict | None, prompt: str, char1: str,
     return lines
 
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+
+
 def folder_image_stats(folder: Path) -> tuple[int, int]:
     """Return `(existing_png_count, next_index)` for an output folder.
 
@@ -310,11 +325,20 @@ def folder_image_stats(folder: Path) -> tuple[int, int]:
                 if p.is_file() and p.suffix.lower() == ".png"]
     except OSError:
         return (0, 1)
-    count = len(pngs)
+    count = 0
     max_idx = 0
     for p in pngs:
         m = _INDEX_RE.search(p.name)
         if m:
             max_idx = max(max_idx, int(m.group(1)))
+        try:
+            with p.open("rb") as image:
+                if image.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+                    continue
+                image.seek(-len(PNG_END), os.SEEK_END)
+                if image.read() == PNG_END:
+                    count += 1
+        except OSError as error:
+            print(f"folder_image_stats: cannot verify image: {error!r}", file=sys.stderr)
     next_index = (max_idx + 1) if max_idx else (count + 1)
     return (count, next_index)

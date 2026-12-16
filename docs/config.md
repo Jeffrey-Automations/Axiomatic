@@ -54,21 +54,26 @@ py -3 wake_autostart.py --profile v4_5 --batch-only
 之後沒有指定的啟動（登入、重新開機、不帶 `--profile` 的叫醒）回到預設。
 可加 `--bot-only` 或 `--batch-only` 限定叫醒範圍。
 
-指定前必須停止本專案所有平台的 bot、批次及其監督者：在跑的行程沿用它們啟動時的版本，
-叫醒時會被略過，只換一部分會讓 bot 與批次、平台與平台之間各用一套。名稱不存在、設定
+指定非預設版本前，必須停止本專案所有平台的 bot、批次及其監督者：在跑的行程沿用它們
+啟動時的版本，叫醒時會被略過，只換一部分會讓 bot 與批次、平台與平台之間各用一套。若要
+叫醒預設版本，腳本會先確認執行中的專案行程也使用目前的預設值（行程啟動之後設定檔又被
+改過的，一律當成不確定）。名稱不存在、設定
 無效、工作未註冊，或無法確認行程狀態時，不留下選擇，也不啟動工作。指定的就是預設時
 等同沒有指定。選擇只在兩分鐘內有效，排程器拒絕執行時會立即清掉，不會在之後的登入或
 開機冒出來。不帶 `--profile` 的叫醒會先清掉殘留的選擇。
 
 在終端機直接執行 `py -3 wake_autostart.py`（不帶 `--profile`）時，會先列出版本並標出預設，
 輸入編號或名稱選擇，直接按 Enter 用預設，Ctrl+C 取消且不叫醒任何工作；選到的等同
-`--profile NAME`，同樣只管這一次。以下情況不詢問、照預設叫醒：不是互動終端機（工作排程器、
-bot 的主機指令、管線）、`--presence-only`、只有一個 profile、設定檔讀不到，或本專案的
-bot、批次、監督者已在執行（那時選別套也會被拒絕）。
+`--profile NAME`，同樣只管這一次。不是互動終端機（工作排程器、bot 的主機指令、管線）、
+`--presence-only`、只有一個 profile、設定檔讀不到，或本專案已有行程在執行時，腳本會跳過
+選單。
 
-先叫醒 bot、晚點才開始產圖時，用 `--profile v4_5 --bot-only` 叫醒 bot，之後用 `/run`
-開始；bot 開始的批次沿用 bot 的版本。bot 已經在跑時再執行
-`--profile v4_5 --batch-only` 會被拒絕，因為看不出在跑的 bot 用的是哪一套。
+先叫醒 bot、晚點才開始產圖時，用 `--profile v4_5 --bot-only` 叫醒 bot，之後用 `/run` 或
+`/launcher start` 開始；兩者都沿用 bot 的版本和模型候選清單。bot 已經在跑時再執行
+`--profile v4_5 --batch-only` 會被拒絕，因為看不出在跑的 bot 用的是哪一套。獨立執行
+`start_webrunner.py` 或 `run_batch.py` 時，監督者在啟動時決定一次版本與模型清單，之後每一次
+重生都沿用；要套用 `batch_config.json` 裡新的 `model_candidates`，請重新啟動 bot 與批次
+監督者。
 
 另行執行的看板（`dashboard_server.py`）一律顯示預設版本的佇列。
 
@@ -398,7 +403,10 @@ presence 用的偵測規則，presence 探針每次 tick 重讀、不必重啟�
   視窗標題 hint、前景視窗 regex）。壞掉的 regex 會印 stderr 警告並略過該條，
   不會讓探針崩潰。
 - `presence_rpc.json`：本機 Rich Presence 設定與開發工具偵測開關。
-  `enabled: false` 或沒有 `client_id` → 整段停用（預設就是停用）。
+  `enabled: false` 或沒有 `client_id` → 整段停用（預設就是停用）。開發工具有
+  `codex`、`claude`、`agy` 三段，各自用 `enabled` 開關偵測、用 `process_names` 指定要比對
+  的行程名稱；同時開著好幾個時兩個通道都只顯示順位最高的一個，順序是
+  **codex → claude → agy**。
 
 三個檔都**不在版本庫裡**，範本是 `presence_games.example.json` 等。整份不存在時
 對應的偵測就安靜停用，其他功能不受影響。

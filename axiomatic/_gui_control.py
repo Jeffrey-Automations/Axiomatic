@@ -3317,7 +3317,8 @@ def run_shell(command: str, *, timeout: float = SHELL_DEFAULT_TIMEOUT_SEC,
         # nosec B603 — arbitrary command execution by design; the gate is at the
         # caller (owner-only). shell=False: argv goes straight to the interpreter,
         # without an extra layer of command-line parsing.
-        proc = subprocess.Popen(  # nosec B603
+        from _process_job import popen
+        proc = popen(  # nosec B603
             argv,
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
@@ -3885,7 +3886,8 @@ def job_start(command: str, *, cwd: Path | None = None,
     try:
         # nosec B603 — arbitrary command execution by design; the gate is at the
         # caller (owner-only).
-        proc = subprocess.Popen(  # nosec B603
+        from _process_job import popen
+        proc = popen(  # nosec B603
             argv,
             cwd=str(cwd or shell_cwd()),
             stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,

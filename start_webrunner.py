@@ -22,6 +22,9 @@ Mirrors the bot's `_watch_for_fallback` supervisor:
   it never looks "rapid" and the rapid-fail gate never fires.
 - rc=4 (generation blocked — a purchase / account dialog): stop immediately,
   no respawn. Retrying cannot help; a fresh Chrome sees the same dialog.
+- rc=7 (`RC_PROFILE_CHANGED` — the generation settings are unavailable or
+  changed under a running batch): stop, no respawn; check the profile and
+  restart. (Upstream numbers this 6; here 5 and 6 are already taken.)
 
 All six parameters come from `bot_config.json` → `webrunner_supervisor`
 via the shared `_bot_config.load_bot_config()` loader, so this launcher
@@ -59,6 +62,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -84,8 +88,9 @@ from pathlib import Path
 from axiomatic import _chrome_slot
 from axiomatic import _connectivity
 from axiomatic._bot_config import load_bot_config
-from axiomatic._run_progress import atomic_write_text
+from axiomatic._shared_files import atomic_text, file_lock
 from axiomatic._supervisor import (
+    RC_PROFILE_CHANGED,
     RC_ZERO_PROGRESS,
     RetainedLog,
     webrunner_exit_made_no_progress,
@@ -167,7 +172,11 @@ def _save_pid(pid: int) -> None:
     webrunner 是它的子行程；但轉接殼會一直等到子行程結束才退出，所以拿它當
     **存活訊號**是正確的（驗證端只問「還活著嗎」）。要**終止**才需要找真正那個
     孫行程——那是 bot `_find_all_webrunner_pids` 的工作，不是這裡。"""
-    atomic_write_text(WEBRUNNER_PID_FILE, str(pid))
+    try:
+        with file_lock(WEBRUNNER_PID_FILE):
+            atomic_text(WEBRUNNER_PID_FILE, str(pid))
+    except OSError as error:
+        print(f"pid publication failed: {error!r}", file=sys.stderr)
 
 
 def _live_webrunner_pid() -> tuple[int | None, bool]:
@@ -231,15 +240,19 @@ def _clear_pid_if_ours(pid: int) -> None:
     `finally` 裡被呼叫的，等於用一個清理路徑的例外蓋掉子行程真正的結束原因。
     方向本來就是對的（讀不出來就不刪，寧可留下別人的存活訊號）。"""
     try:
-        raw = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return
-    if raw != str(pid):
-        return
-    try:
-        WEBRUNNER_PID_FILE.unlink()
-    except OSError:
-        pass
+        with file_lock(WEBRUNNER_PID_FILE):
+            try:
+                raw = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                return
+            if raw != str(pid):
+                return
+            try:
+                WEBRUNNER_PID_FILE.unlink()
+            except OSError:
+                pass
+    except OSError as error:
+        print(f"pid cleanup failed: {error!r}", file=sys.stderr)
 
 
 def _network_is_up() -> bool:
@@ -279,6 +292,8 @@ def main() -> int:
         choices=sorted(SCRIPTS.keys()),
         help="Which webrunner variant to launch (default: selenium).",
     )
+    parser.add_argument("--profile", help="Use this generation profile for the entire run.")
+    parser.add_argument("--models-json", help=argparse.SUPPRESS)
     args = parser.parse_args()
     script = SCRIPTS[args.variant]
     if not script.exists():
@@ -313,24 +328,7 @@ def main() -> int:
     # 附加模式：跨「崩潰 → 重生」與跨啟動器重啟都要留得住，那正是要查的接縫。
     # 開檔前先修剪，所以封頂發生在每次啟動，不會在長時間執行中途搬檔。
     retention_sec = log_retention_sec(bot_config["log_retention_days"])
-    prune_log_by_age(WEBRUNNER_LOG, max_age_sec=retention_sec)
-    trim_log(WEBRUNNER_LOG, max_bytes=LOG_MAX_BYTES,
-             keep_bytes=LOG_KEEP_BYTES)
-    try:
-        log = RetainedLog(WEBRUNNER_LOG, max_age_sec=retention_sec)
-    except OSError as error:
-        # 記錄檔開不起來不該擋住整批產圖——降級成「只有主控台」，照舊往下跑。
-        print(f"supervisor: cannot open log ({error!r}); console only",
-              file=sys.stderr)
-        log = None
-
-    # 鎖要綁在區域變數上並活到 return，但**理由不是「被回收就會放掉」**——
-    # `InstanceLock` 刻意沒有 `__del__`（本機實測；
-    # `test_supervisor.test_instance_lock_must_not_grow_a_del_method`
-    # 在守），所以丟掉參照只是洩漏一個 fd，鎖仍然握著到行程結束。留著這個名字是
-    # 為了讓「收尾」在程式碼上看得出來。**不要**因為讀到舊的那句說法就去補一個
-    # `__del__`：補完之後才會真的長出它警告的那個缺陷——呼叫端只要沒把它存進變數，
-    # 鎖就被靜默放掉，第二個監督者當場起得來。
+    log = None
     lock = acquire_single_instance_lock(LOCK_FILE)
     if lock is None:
         others = other_launcher_pids(Path(__file__).name)
@@ -340,27 +338,53 @@ def main() -> int:
         say(log, "supervisor: 要改跑這一個的話，先結束既有的那個再重新啟動。",
             err=True)
         return 1
-    if lock.degraded:
-        # 降級不是錯誤，但**一定要講出來**：拿不到互斥保護卻照常啟動是刻意的
-        # 取捨（見 `acquire_single_instance_lock`），而無聲的降級等於根本沒有
-        # 這把鎖。這一側後果更重——兩個批次監督者同時跑會變成兩個 webrunner 搶
-        # 同一份設定檔目錄、互相 nuclear sweep，而兩邊的紀錄看起來都正常。
-        # 兩支啟動器的措辭刻意一致。
-        say(log, "supervisor: 注意——這台機器上的單一實例保護沒有生效，"
-                 "這次不會擋掉重複啟動，請自己確認只開了一個。")
-
-    # 這一次用哪一套生成設定：只在啟動時讀**一次**（拿到鎖之後），之後每一輪重生的批次
-    # 都繼承同一個環境變數（`stream_child` 每次 spawn 都從 `os.environ` 複製）。沒有
-    # `wake_autostart.py --profile` 留下的新鮮選擇就用預設。見 `_supervisor` 那一節。
-    apply_generation_selection(GENERATION_SELECTION_KEY, log)
-
     try:
+        other, decided = _live_webrunner_pid()
+        if other is not None or not decided:
+            say(None, "supervisor: webrunner.pid busy or unreadable, refusing to start", err=True)
+            return 1
+        prune_log_by_age(WEBRUNNER_LOG, max_age_sec=retention_sec)
+        trim_log(WEBRUNNER_LOG, max_bytes=LOG_MAX_BYTES,
+                 keep_bytes=LOG_KEEP_BYTES)
+        try:
+            log = RetainedLog(WEBRUNNER_LOG, max_age_sec=retention_sec)
+        except OSError as error:
+            # 記錄檔開不起來不該擋住整批產圖——降級成「只有主控台」，照舊往下跑。
+            print(f"supervisor: cannot open log ({error!r}); console only",
+                  file=sys.stderr)
+            log = None
+        if lock.degraded:
+            # 降級不是錯誤，但**一定要講出來**：拿不到互斥保護卻照常啟動是刻意的
+            # 取捨（見 `acquire_single_instance_lock`），而無聲的降級等於根本沒有
+            # 這把鎖。這一側後果更重——兩個批次監督者同時跑會變成兩個 webrunner 搶
+            # 同一份設定檔目錄、互相 nuclear sweep，而兩邊的紀錄看起來都正常。
+            # 兩支啟動器的措辭刻意一致。
+            say(log, "supervisor: 注意——這台機器上的單一實例保護沒有生效，"
+                     "這次不會擋掉重複啟動，請自己確認只開了一個。")
+
+        # 這一次用哪一套生成設定：只在啟動時讀**一次**（拿到鎖之後），之後每一輪重生的批次
+        # 都繼承同一個環境變數（`stream_child` 每次 spawn 都從 `os.environ` 複製）。沒有
+        # `wake_autostart.py --profile` 留下的新鮮選擇就用預設。見 `_supervisor` 那一節。
+        try:
+            selected = apply_generation_selection(GENERATION_SELECTION_KEY, log, explicit=args.profile)
+            # _generation_config 在匯入時即載入 profile，必須先完成這次啟動的選擇。
+            from axiomatic._batch_config import load_batch_config
+            from axiomatic._generation_config import MODELS_ENV, load_generation_profile
+            profile = load_generation_profile(profile=selected)
+            models = profile.resolve_models(load_batch_config()["model_candidates"], args.models_json)
+        except (OSError, ValueError) as error:
+            say(log, f"supervisor: invalid generation settings: {error}", err=True)
+            return 1
+
         return _supervise(cmd, args.variant, log, backoff_min=backoff_min,
+                          child_env={MODELS_ENV: json.dumps(models),
+                                     "WEBRUNNER_GENERATION_IDENTITY": profile.identity(models)},
                           backoff_max=backoff_max, healthy_sec=healthy_sec,
                           rapid_threshold_sec=rapid_threshold_sec,
                           rapid_giveup=rapid_giveup,
                           zero_progress_giveup=zero_progress_giveup)
     finally:
+        lock.release()
         if log is not None:
             try:
                 log.close()
@@ -369,6 +393,7 @@ def main() -> int:
 
 
 def _supervise(cmd: list[str], variant: str, log, *, backoff_min: float,
+               child_env: dict[str, str] | None = None,
                backoff_max: float, healthy_sec: float,
                rapid_threshold_sec: float, rapid_giveup: int,
                zero_progress_giveup: int) -> int:
@@ -446,6 +471,7 @@ def _supervise(cmd: list[str], variant: str, log, *, backoff_min: float,
 
         try:
             rc = stream_child(cmd, log, cwd=str(REPO_ROOT),
+                              extra_env=child_env,
                               on_spawn=_on_spawn,
                               pump_name="webrunner-log-pump")
         except KeyboardInterrupt:
@@ -464,6 +490,10 @@ def _supervise(cmd: list[str], variant: str, log, *, backoff_min: float,
         # 站方擋住生成（購買／方案資訊）：重生只會看到同一個對話框，還會每輪重跑
         # 一次登入 ＋ setup。直接停下來等人處理。
         if webrunner_exit_needs_human(rc):
+            if rc == RC_PROFILE_CHANGED:
+                say(log, "supervisor: generation settings changed or unavailable, "
+                         "check configuration and restart.", err=True)
+                return 1
             say(
                 log,
                 f"supervisor: webrunner stopped after {alive_for:.0f}s because "

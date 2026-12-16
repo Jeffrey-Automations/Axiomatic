@@ -20,8 +20,8 @@ r"""discord_rpc.py — 自製的 Discord 本機 Rich Presence client（等同 py
 設定檔：`presence_rpc.json`（repo 根目錄，optional）。schema 見
 `_DEFAULT_RPC_CONFIG` 與 README。`enabled=false` 或沒填 `client_id` → 整段
 停用。本模組與 `presence_probe.py` **共讀**同一個 JSON 但彼此不互相 import：
-discord_rpc 讀 client_id / kinds 等「怎麼顯示」，presence_probe 讀 `claude`
-區塊「要不要偵測 Claude」。
+discord_rpc 讀 client_id / kinds 等「怎麼顯示」，presence_probe 讀各 AI 工具的
+偵測開關與行程名稱。
 
 公開介面：
     load_rpc_config()                       → 完整 config dict（每 tick 讀，便宜）
@@ -32,6 +32,7 @@ discord_rpc 讀 client_id / kinds 等「怎麼顯示」，presence_probe 讀 `cl
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 import socket
@@ -40,6 +41,11 @@ import sys
 import time
 import uuid
 from pathlib import Path
+
+try:
+    from _warn_dedup import warn_once as _warn_once
+except ImportError:
+    from axiomatic._warn_dedup import warn_once as _warn_once
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RPC_CONFIG_FILE = PROJECT_ROOT / "presence_rpc.json"
@@ -60,17 +66,14 @@ _MAX_LEN = 128
 # 斷線後下個 tick 重連。
 _MAX_FRAME = 1 << 20        # 1 MiB
 
-# Unix domain socket 的 I/O timeout。桌面 app 正常都是毫秒級回應，這裡只是
-# 避免對方卡死時把呼叫端的 worker thread 永久掛住。
-# 注意：Windows named pipe 走的是一般檔案物件，**沒有**對應的 timeout 機制，
-# 那條路徑的讀取仍可能無限期阻塞（見模組說明）。
+# Windows named pipe 和 Unix domain socket 的 I/O 上限。
 _IPC_TIMEOUT_SEC = 10.0
 
 
 # ---------- 設定檔 ----------------------------------------------------------
 
 # 每個 probe kind 的「怎麼顯示」預設。name / details / state / *_text 支援
-# `{name}` 佔位符（會被偵測到的遊戲名 / 歌名 / "Claude Code" 取代）。
+# `{name}` 佔位符（會被偵測到的遊戲名 / 歌名 / AI 工具名稱 取代）。
 #   name        → 狀態最上面那行粗體字。**預設用執行中的應用程式名**
 #                 （`{name}`），實測 Discord 桌面 client 的 RPC 會吃這個欄位
 #                 （不再被鎖死成註冊的 application 名）。
@@ -78,29 +81,21 @@ _IPC_TIMEOUT_SEC = 10.0
 #                 **預設留空 = 不顯示圖片**；要圖片再自己填 key（並上傳）。
 #   show_timestamp=true → 帶 start 時間戳，Discord 端顯示「已經過 MM:SS」。
 #   type：0=Playing、2=Listening、3=Watching。
+_AI_KINDS = ("codex", "claude", "agy")
+_DEFAULT_PLAYING = {
+    "type": 0,
+    "name": "{name}",
+    "details": "",
+    "state": "",
+    "large_image": "",
+    "large_text": "",
+    "small_image": "",
+    "small_text": "",
+    "show_timestamp": True,
+}
 _DEFAULT_KIND_CONFIG: dict = {
-    "claude": {
-        "type": 0,
-        "name": "{name}",
-        "details": "",
-        "state": "",
-        "large_image": "",
-        "large_text": "",
-        "small_image": "",
-        "small_text": "",
-        "show_timestamp": True,
-    },
-    "playing": {
-        "type": 0,
-        "name": "{name}",
-        "details": "",
-        "state": "",
-        "large_image": "",
-        "large_text": "",
-        "small_image": "",
-        "small_text": "",
-        "show_timestamp": True,
-    },
+    **{kind: dict(_DEFAULT_PLAYING) for kind in _AI_KINDS},
+    "playing": dict(_DEFAULT_PLAYING),
     "listening": {
         "type": 2,
         "name": "{name}",
@@ -160,9 +155,8 @@ _DEFAULT_RPC_CONFIG: dict = {
     # 鏡像鏡到自己；設 false 則照舊把它也鏡進來。
     "mirror_ignore_own_rpc": True,
     "kinds": _DEFAULT_KIND_CONFIG,
-    # `claude` 區塊由 presence_probe.py 讀（偵測用），這裡不碰，但保留在
-    # 預設裡讓 load_rpc_config 的回傳完整、方便 /probe_status 一起印。
-    "claude": {"enabled": True, "process_names": ["claude.exe"]},
+    **{kind: {"enabled": True, "process_names": [f"{kind}.exe"]}
+       for kind in _AI_KINDS},
 }
 
 
@@ -186,23 +180,10 @@ def load_rpc_config() -> dict:
     """讀 `presence_rpc.json`，缺檔 / 壞檔 / 型別不符一律退回預設、不丟例外。
     每次呼叫都重讀（跟 presence_games.json 一致），讓編輯設定檔下個 probe
     tick 就生效，不必 !restart。"""
-    cfg = {
-        "enabled": _DEFAULT_RPC_CONFIG["enabled"],
-        "client_id": _DEFAULT_RPC_CONFIG["client_id"],
-        "refresh_sec": _DEFAULT_RPC_CONFIG["refresh_sec"],
-        "mirror_ignore_own_rpc": _DEFAULT_RPC_CONFIG["mirror_ignore_own_rpc"],
-        # **`deepcopy` 不是潔癖。** 淺複製只會複製外層，`claude.process_names`
-        # 那個 list 仍與模組常數是同一個物件——呼叫端 append 一次，預設值就被
-        # 永久污染，而這支每個 probe tick 都會被叫一次，所以髒的會一路傳下去。
-        # `_bot_config._fallback_bot_config` 為了同一件事踩過同一個坑（那次是
-        # `user_roles` 的三份 id 清單，污染它等於讓權限閘門憑空變成「已設定」）。
-        # 對照：`presence_probe._load_claude_detection` 讀同一個區塊卻可以共用
-        # 同一個物件，因為它回的是 tuple——差別只在容器可不可變。
-        "kinds": copy.deepcopy(_DEFAULT_KIND_CONFIG),
-        "claude": copy.deepcopy(_DEFAULT_RPC_CONFIG["claude"]),
-    }
+    # 每次都要複製各工具的 process_names 清單，以免呼叫端改到下次讀取的預設值。
+    cfg = copy.deepcopy(_DEFAULT_RPC_CONFIG)
     try:
-        text = RPC_CONFIG_FILE.read_text(encoding="utf-8")
+        text = RPC_CONFIG_FILE.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return cfg
         # `UnicodeDecodeError` 是 `ValueError` 的子類別、**不是** `OSError`：
@@ -210,20 +191,18 @@ def load_rpc_config() -> dict:
         # 正是 cp950、檔案內容幾乎都含中文。不用 `errors="replace"` 靜靜吞掉——
         # 那會把亂碼當成有效值用下去，比退回預設糟。
     except (OSError, UnicodeDecodeError) as error:
-        print(f"discord_rpc: read {RPC_CONFIG_FILE.name} failed: {error!r}",
-              file=sys.stderr)
+        _warn_once(f"discord_rpc: read {RPC_CONFIG_FILE.name} failed: {error!r}")
         return cfg
     try:
         data = json.loads(text or "{}")
     except json.JSONDecodeError as error:
-        print(f"discord_rpc: parse {RPC_CONFIG_FILE.name} failed: {error!r}",
-              file=sys.stderr)
+        _warn_once(f"discord_rpc: parse {RPC_CONFIG_FILE.name} failed: {error!r}")
         return cfg
     if not isinstance(data, dict):
         return cfg
     if isinstance(data.get("enabled"), bool):
         cfg["enabled"] = data["enabled"]
-    if isinstance(data.get("client_id"), (str, int)):
+    if isinstance(data.get("client_id"), (str, int)) and not isinstance(data["client_id"], bool):
         cfg["client_id"] = str(data["client_id"]).strip()
     rs = data.get("refresh_sec")
     if _is_finite_number(rs) and rs > 0:
@@ -234,15 +213,19 @@ def load_rpc_config() -> dict:
     if isinstance(kinds, dict):
         for kind, default in _DEFAULT_KIND_CONFIG.items():
             cfg["kinds"][kind] = _merge_kind(kinds.get(kind), default)
-    claude = data.get("claude")
-    if isinstance(claude, dict):
-        if isinstance(claude.get("enabled"), bool):
-            cfg["claude"]["enabled"] = claude["enabled"]
-        pn = claude.get("process_names")
+    for kind in _AI_KINDS:
+        block = data.get(kind)
+        if isinstance(block, bool):
+            cfg[kind]["enabled"] = block
+        if not isinstance(block, dict):
+            continue
+        if isinstance(block.get("enabled"), bool):
+            cfg[kind]["enabled"] = block["enabled"]
+        pn = block.get("process_names")
         if isinstance(pn, list):
             names = [s for s in pn if isinstance(s, str) and s.strip()]
             if names:
-                cfg["claude"]["process_names"] = names
+                cfg[kind]["process_names"] = names
     return cfg
 
 
@@ -315,10 +298,52 @@ def build_activity(probe, cfg: dict, started_at_ms: int) -> dict | None:
 
 # ---------- transport（Windows named pipe / Unix domain socket）------------
 
+class _WindowsPipe(io.RawIOBase):
+    """使用可取消的重疊 I/O，讓逾時後的 worker 能真正退出。"""
+
+    def __init__(self, path):
+        import _winapi as win
+        self._handle = win.CreateFile(
+            path, win.GENERIC_READ | win.GENERIC_WRITE, 0, win.NULL,
+            win.OPEN_EXISTING, win.FILE_FLAG_OVERLAPPED, win.NULL)
+
+    @staticmethod
+    def _finish(operation, status):
+        import _winapi as win
+        try:
+            if status == win.ERROR_IO_PENDING:
+                result = win.WaitForSingleObject(operation.event, int(_IPC_TIMEOUT_SEC * 1000))
+                if result != win.WAIT_OBJECT_0:
+                    raise TimeoutError("Discord IPC timeout")
+        except BaseException:
+            operation.cancel()
+            raise
+        finally:
+            # Windows 完成或確認取消之前，不可釋放 OVERLAPPED 或其緩衝區。
+            count, error = operation.GetOverlappedResult(True)
+        if error:
+            raise OSError(error, "Discord IPC failed")
+        return count
+
+    def read(self, size):
+        import _winapi as win
+        operation, status = win.ReadFile(self._handle, size, overlapped=True)
+        self._finish(operation, status)
+        return operation.getbuffer()
+
+    def write(self, data):
+        import _winapi as win
+        return self._finish(*win.WriteFile(self._handle, data, overlapped=True))
+
+    def close(self):
+        import _winapi as win
+        if not self.closed and hasattr(self, "_handle"):
+            super().close()
+            win.CloseHandle(self._handle)
+
+
 class _Transport:
-    """把 Windows named pipe（檔案物件）跟 Unix domain socket 包成同一組
-    read/write/close 介面。Windows 上 named pipe 直接用 open(path,'r+b') 當
-    binary 檔讀寫即可。"""
+    """把 Windows named pipe 跟 Unix domain socket 包成同一組 read/write/close 介面。"""
 
     def __init__(self, file_obj=None, sock=None, path=""):
         self._file = file_obj
@@ -372,18 +397,17 @@ def _running_on_windows() -> bool:
     return os.name == "nt"
 
 
-def _open_transport() -> _Transport | None:
-    """掃 discord-ipc-0 ~ 9，第一個連得上的就回 _Transport；全失敗回 None
-    （多半是 Discord 桌面 app 沒開）。"""
+def _open_transports():
+    """逐一連線，讓呼叫端握手成功後再停止掃描。"""
     if _running_on_windows():
         for i in range(10):
             path = rf"\\.\pipe\discord-ipc-{i}"
             try:
-                f = open(path, "r+b", buffering=0)
+                f = _WindowsPipe(path)
             except OSError:
                 continue
-            return _Transport(file_obj=f, path=path)
-        return None
+            yield _Transport(file_obj=f, path=path)
+        return
     # Unix：socket 檔放在 runtime dir（含 Flatpak / snap 常見子目錄）。
     base = (os.environ.get("XDG_RUNTIME_DIR")
             or os.environ.get("TMPDIR")
@@ -412,8 +436,7 @@ def _open_transport() -> _Transport | None:
                     except OSError:
                         pass
                 continue
-            return _Transport(sock=s, path=path)
-    return None
+            yield _Transport(sock=s, path=path)
 
 
 class RichPresenceClient:
@@ -485,21 +508,21 @@ class RichPresenceClient:
 
     def _connect(self, client_id: str) -> bool:
         self._disconnect()
-        transport = _open_transport()
-        if transport is None:
-            self._fail("IPC pipe 找不到（桌面 app 沒開？）")
-            return False
-        self._t = transport
-        try:
-            self._send(_OP_HANDSHAKE, {"v": 1, "client_id": str(client_id)})
-            op, data = self._recv()
-        except OSError as error:
-            self._fail(f"handshake I/O 失敗: {error!r}")
+        reason = "IPC pipe 找不到（桌面 app 沒開？）"
+        for transport in _open_transports():
+            self._t = transport
+            try:
+                self._send(_OP_HANDSHAKE, {"v": 1, "client_id": str(client_id)})
+                op, data = self._recv()
+            except OSError as error:
+                reason = f"handshake I/O 失敗: {error!r}"
+            else:
+                if op == _OP_FRAME and data.get("evt") == "READY":
+                    break
+                reason = f"handshake 被拒（client_id 無效？）: {data}"
             self._disconnect()
-            return False
-        if op == _OP_CLOSE:
-            self._fail(f"handshake 被拒（client_id 無效？）: {data}")
-            self._disconnect()
+        else:
+            self._fail(reason)
             return False
         self._client_id = str(client_id)
         self._connected = True

@@ -605,7 +605,8 @@ def test_queue_names_the_real_files_only_to_the_owner(queue_files, monkeypatch):
 
 @pytest.mark.parametrize("prompt", [None, "end\na\n"])
 def test_queue_with_nothing_to_run_is_idle_and_says_so(queue_files, monkeypatch, prompt):
-    """四個都空，或第一筆就是 `end`：實際一組都不會跑。"""
+    """沒有預設值且四個都空，或第一筆就是 `end`，實際一組都不會跑。"""
+    monkeypatch.setattr(b, "_fallback_text", lambda path: "")
     if prompt is not None:
         queue_files.write("TODO_PROMPT_FILE", prompt)
         queue_files.write("TODO_FILE_1", "x\n")
@@ -616,3 +617,10 @@ def test_queue_with_nothing_to_run_is_idle_and_says_so(queue_files, monkeypatch,
         assert fields["組數（最大）"] == "**0**"
     else:
         assert fields["有效組數（至 `end`）"] == "**0** / 2"
+
+
+def test_queue_counts_a_fallback_only_run(queue_files, monkeypatch):
+    monkeypatch.setattr(b, "_fallback_text", lambda path: "P" if path == b.PROMPT_FILE else "")
+    embed, fields = _queue_embed(monkeypatch, _message())
+    assert fields["組數（最大）"] == "**1**"
+    assert embed.footer.text is None

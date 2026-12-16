@@ -448,9 +448,24 @@ _CHROME_LOCK_FILES = (
 )
 
 
+_driver_tree: dict[int, float] = {}
+
+
+def _remember_driver(service) -> None:
+    """只記錄這次啟動的服務與子行程。保留初次快照，以防重啟前服務已先退出。"""
+    proc = getattr(service, "process", None)
+    if _SUPPRESS_ORPHAN_SWEEP or proc is None or proc.poll() is not None:
+        return
+    tree = ws.verify_capture_tree(proc.pid)
+    if proc.poll() is None:
+        _driver_tree.update((pid, born) for pid, born in tree.items() if born is not None)
+
+
 def _kill_orphan_chrome() -> None:
-    """過去的實例由工作物件回收；不再掃描或停止其他人的瀏覽器。"""
-    return None
+    """清除本次工作階段中結束失敗的瀏覽器，不碰其他實例。"""
+    if _driver_tree and not _SUPPRESS_ORPHAN_SWEEP:
+        ws.verify_reap_tree(_driver_tree)
+        _driver_tree.clear()
 
 
 # Snapshot 設計：跟 webrunner_je_only 對稱 — 每次 spawn 前 copy
@@ -910,6 +925,7 @@ def start_driver() -> None:
             wr.set_driver("chrome", options=cli_args,
                           experimental_options=experimental,
                           service=service, install_driver=False)
+            _remember_driver(service)
             ok = True
             break
         except Exception as err:  # pylint: disable=broad-except
@@ -926,6 +942,7 @@ def start_driver() -> None:
             # 下一次嘗試**之前**——chromedriver 每次啟動會清空 `--log-path` 指的
             # 檔，所以這一次的內容在 attempt+1 建立 service 時就沒了。
             _dump_chromedriver_log_tail()
+            _remember_driver(service)
             if attempt < max_attempts:
                 _kill_orphan_chrome()
                 time.sleep(2.0)
@@ -935,6 +952,8 @@ def start_driver() -> None:
                 _clear_snapshot_locks(snapshot)
                 cli_args[-1] = f"--user-data-dir={snapshot}"
     if not ok:
+        if _driver_tree:
+            _kill_orphan_chrome()
         raise RuntimeError(
             f"Chrome failed to start after {max_attempts} attempts "
             f"(likely Out of Memory or a chromedriver/Chrome version "
@@ -1195,10 +1214,12 @@ def _restart_chrome_session(email: str, password: str) -> None:
     fresh session can't log in / set up. Caller re-fills the current pair's
     prompts afterwards."""
     snap_dir = _CURRENT_SNAPSHOT_PROFILE
+    _remember_driver(getattr(getattr(wr, "current_webdriver", None), "service", None))
     try:
         wr.quit()
     except Exception:  # pylint: disable=broad-except  # nosec B110
         pass
+    _kill_orphan_chrome()
     if snap_dir is not None:
         try:
             _sync_chrome_profile_back(snap_dir)
@@ -1209,7 +1230,6 @@ def _restart_chrome_session(email: str, password: str) -> None:
             # 登入 profile 的完整主機路徑寫進 log。
             print(f"  sync-back during restart failed: {error!r}",
                   file=sys.stderr)
-    _kill_orphan_chrome()
     start_driver()  # rebinds the wr driver + resets _CURRENT_SNAPSHOT_PROFILE
     if not _setup_session(email, password):
         raise RuntimeError("re-login failed after Chrome restart")
@@ -1262,7 +1282,7 @@ def main() -> int:
         ws.publish_generation_identity(ws.GENERATION_IDENTITY)
     except (OSError, ValueError, ws.GenerationProfileChanged) as error:
         print(f"generation profile unavailable: {error}", file=sys.stderr)
-        return ws.RC_GENERATION_BLOCKED
+        return ws.RC_PROFILE_CHANGED
     print("===== webrunner_je_only — pure je_web_runner driver =====")
     # 啟動當下的程式碼指紋，凍在這裡（import 都跑完了）。這一行是事後判讀
     # traceback 原始碼文字、以及回答「那個修正在這個行程裡生效了沒」的錨點——
@@ -1287,11 +1307,15 @@ def main() -> int:
     # ——那個檔回答的是「有沒有人排了一張單圖」，不是「我這個行程是誰」。
     mode = ws.parse_run_mode(sys.argv)
     # Preflight BEFORE Chrome boot: nothing to do (and this run was not spawned
-    # as a single-image server) → rc=1 without spawning Chrome (preserves the
+    # as a single-image server) → rc=0 without spawning Chrome (preserves the
     # old "don't boot for empty"). 空佇列 ＋ 磁碟上躺著一個舊請求檔，現在不會
     # 再讓我們白開一次 Chrome。
-    if not ws.run_preflight(mode == ws.RUN_MODE_SINGLE_IMAGE_SERVER):
-        return 1
+    try:
+        if not ws.run_preflight(mode == ws.RUN_MODE_SINGLE_IMAGE_SERVER):
+            return 0
+    except ws.GenerationProfileChanged as error:
+        print(f"queue recovery stopped: {error}", file=sys.stderr)
+        return ws.RC_PROFILE_CHANGED
     # Reap orphan Chrome from any prior crashed / killed run before we spawn
     # our own (the "舊實例" spiral — see _kill_orphan_chrome).
     _kill_orphan_chrome()

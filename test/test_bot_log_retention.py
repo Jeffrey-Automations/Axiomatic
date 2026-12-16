@@ -347,14 +347,14 @@ def test_spawn_rotates_and_starts_the_batch_under_the_prune_lock(spawn):
         "webrunner.log while a bot-started batch runs")
 
 
-def test_spawn_still_starts_when_the_prune_holds_the_lock(spawn, monkeypatch, capsys):
-    """A stuck prune does not block the spawn, and the spawn must not release a
-    lock it never took."""
+def test_spawn_refuses_when_the_prune_holds_the_lock(spawn, monkeypatch, capsys):
+    """A stuck prune blocks the spawn, and the spawn must not release a lock it
+    never took."""
     monkeypatch.setattr(b, "_LOG_PRUNE_SPAWN_WAIT_SEC", 0.05)
     assert b._LOG_PRUNE_LOCK.acquire(timeout=1)
     try:
         ok, _msg = b._spawn_webrunner()
-        assert ok
+        assert not ok and not spawn["popen_locked"] and not spawn["rotate_locked"]
         assert b._LOG_PRUNE_LOCK.locked(), "the spawn released a lock someone else holds"
     finally:
         b._LOG_PRUNE_LOCK.release()

@@ -3596,7 +3596,7 @@ def test_streaming_media_only():
             f"local/unapproved source {source} -> rejected")
 
     saved = (pp.probe_game_process, pp.probe_smtc_raw_async,
-             pp.probe_foreground_music, pp.probe_claude_code)
+             pp.probe_foreground_music, pp.probe_ai_tools)
 
     async def fake_raw(_timeout=6.0):
         return {"title": "local.mp3", "artist": "", "source": "vlc",
@@ -3606,7 +3606,7 @@ def test_streaming_media_only():
         pp.probe_game_process = lambda: None
         pp.probe_smtc_raw_async = fake_raw
         pp.probe_foreground_music = lambda: None
-        pp.probe_claude_code = lambda: None
+        pp.probe_ai_tools = lambda: {}
         signals = asyncio.run(pp.probe_signals_async())
         _eq(signals["music_strict"], None, "VLC strict signal -> none")
         _eq(signals["music_any"], None,
@@ -3615,7 +3615,7 @@ def test_streaming_media_only():
             "VLC local file does not become bot activity")
     finally:
         (pp.probe_game_process, pp.probe_smtc_raw_async,
-         pp.probe_foreground_music, pp.probe_claude_code) = saved
+         pp.probe_foreground_music, pp.probe_ai_tools) = saved
 
 
 def test_rotate_ndjson_tail():
@@ -6868,11 +6868,11 @@ def test_every_pause_the_bot_writes_is_one_the_batch_understands(monkeypatch, tm
 
     _pause("after current")
     assert not _blocks_at("between images"), "finish the current pair first: no stop between images"
-    assert _blocks_at("alice pair")
+    assert _blocks_at("pair boundary")
 
     _pause("after 2")
-    assert not _blocks_at("alice pair") and not _blocks_at("bob pair")
-    assert _blocks_at("carol pair"), "must stop after two pairs"
+    assert not _blocks_at("pair boundary") and not _blocks_at("pair boundary")
+    assert _blocks_at("pair boundary"), "must stop after two pairs"
 
     _sr_run(b.cmd_pause(types.SimpleNamespace(), "after " + "9" * 5000))
     assert sent[-1].startswith("用法"), "a five-thousand-digit pair count must not make the command raise"
@@ -9704,19 +9704,14 @@ def test_the_spawn_path_actually_calls_the_rotation():
     tree = ast.parse(inspect.getsource(b._spawn_webrunner))
     rotate_line = open_line = None
     for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "_rotate_webrunner_log"):
+        if not isinstance(node, ast.Call):
+            continue
+        if ast.unparse(node.func) == "_rotate_webrunner_log":
             rotate_line = node.lineno
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "open"
-                and any(isinstance(a, ast.Constant) and a.value == "a"
-                        for a in node.args)):
+        if (ast.unparse(node.func) == "WEBRUNNER_LOG.write_text" and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == ""):
             open_line = node.lineno
-    assert rotate_line is not None, (
-        "`_spawn_webrunner` 沒有呼叫 `_rotate_webrunner_log()`——"
-        "輪替寫好了但沒接上，行為跟修之前一模一樣而且完全無聲。")
-    assert open_line is not None, (
-        "找不到 `open(..., \"w\")`；截斷的寫法改過的話這支測試要跟著改。")
+    assert rotate_line is not None and open_line is not None
     assert rotate_line < open_line, (
         "輪替跑在截斷**之後**——那會把剛清空的檔案留成 `.prev`，"
         "上一輪的內容照樣不見。")
@@ -19625,6 +19620,7 @@ def _eta(monkeypatch, queues, *, spi=60.0, rest_until=None, cfg=None):
     config = {"images_per_character": 10, "schedule_limit_hours": 1.0, "rest_hours": 2.0}
     config.update(cfg or {})
     monkeypatch.setattr(b, "read_todo_entries", lambda path: list(files[path]))
+    monkeypatch.setattr(b, "_fallback_text", lambda path: "")
     monkeypatch.setattr(b, "load_batch_config", lambda: config)
     monkeypatch.setattr(b, "_seconds_per_image", lambda: (spi, True, "window", True))
     monkeypatch.setattr(b, "_scheduled_rest_until",

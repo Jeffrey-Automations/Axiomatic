@@ -367,3 +367,51 @@ def test_config_show_never_writes_the_file(batch_config, monkeypatch):
     _run(b.cmd_config(_STRANGER))
     assert batch_config.read_text(encoding="utf-8") == body
     assert sorted(p.name for p in batch_config.parent.iterdir()) == ["batch_config.json"]
+
+
+def test_queue_edit_cannot_restore_a_consumed_row(queues, monkeypatch):
+    sent = _replies(monkeypatch)
+    queues.char1.write_text("B\n", encoding="utf-8")
+    assert not _run(b.write_todo_edit(_owner(), queues.char1, ["A", "B"], ["A", "B", "C"]))
+    assert queues.char1.read_text(encoding="utf-8") == "B\n"
+    assert sent and not b._UNDO_STACK
+
+
+def test_failed_replace_leaves_no_undo_record(queues, monkeypatch):
+    queues.prompt.write_text("P1\n", encoding="utf-8")
+
+    def fail(*args, **kwargs):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(b, "_atomic_write_text", fail)
+    with pytest.raises(OSError):
+        b.write_todo_entries(queues.prompt, ["P2"])
+    b._reconstruct_undo_stack()
+    assert not b._UNDO_STACK and not _backups(queues)
+
+
+def test_reconstructed_undo_is_scoped_to_current_profile_and_directory(queues, monkeypatch, tmp_path):
+    monkeypatch.setattr(b, "PROJECT_ROOT", tmp_path)
+    nested = tmp_path / "subset" / "todo_prompt.md"
+    nested.parent.mkdir()
+    monkeypatch.setattr(b, "TODO_PROMPT_FILE", nested)
+    nested.write_text("P1\n", encoding="utf-8")
+    b.write_todo_entries(nested, ["P2"])
+    b._UNDO_STACK.clear()
+    (queues.backup / "todo_prompt.md.20261216T000000.012.bak").write_text("wrong", encoding="utf-8")
+    (queues.backup / "todo_prompt_v4_5.md.20261216T000000.013.bak").write_text("wrong", encoding="utf-8")
+    b._reconstruct_undo_stack()
+    assert [p for p, _ in b._UNDO_STACK] == [nested]
+    _replies(monkeypatch)
+    _run(b.cmd_undo(_owner()))
+    assert nested.read_text(encoding="utf-8") == "P1\n"
+
+
+def test_plan_switches_to_character_two_default_after_last_real_row(queues, monkeypatch):
+    queues.char1.write_text("a\nb\nc\n", encoding="utf-8")
+    queues.char2.write_text("x\n", encoding="utf-8")
+    defaults = {b.CHARACTER2_FILE: "fb2", b.PROMPT_FILE: "end"}
+    monkeypatch.setattr(b, "_fallback_text", lambda path: defaults.get(path, ""))
+    plan, fb = b._compute_run_plan()
+    assert fb["prompt"] and [row[2] for row in plan] == ["x", "fb2", "fb2"]
+    assert [row[0] for row in plan] == ["end"] * 3

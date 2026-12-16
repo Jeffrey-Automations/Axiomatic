@@ -478,7 +478,7 @@ def test_a_checkpoint_that_is_already_complete_is_reused_and_then_popped(capsys)
         folder = h.dir / "output" / "a_done"
         folder.mkdir(parents=True)
         for i in range(2):
-            (folder / f"{i}.png").write_bytes(b"x")
+            (folder / f"{i}.png").write_bytes(ws._run_progress.PNG_SIGNATURE + ws._run_progress.PNG_END)
         _checkpoint("a_done", saved=2, target=2)
         seen = []
 
@@ -538,7 +538,7 @@ def test_a_checkpoint_with_a_nonsense_saved_count_falls_back_to_the_disk():
         _one_pair(h)
         folder = h.dir / "output" / "a_part"
         folder.mkdir(parents=True)
-        (folder / "0.png").write_bytes(b"x")
+        (folder / "0.png").write_bytes(ws._run_progress.PNG_SIGNATURE + ws._run_progress.PNG_END)
         _checkpoint("a_part", saved=0, target=3)
         import _run_progress as rp
         prog = rp.read_progress()

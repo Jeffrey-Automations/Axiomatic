@@ -818,7 +818,7 @@ class FakeBrowserPort:
         # ——那是正式環境裡的異常狀況（2026-08-27 在正式輸出裡實測到的發生率
         # 是 120 張裡 1 張），拿它當所有迴圈測試的常態，內容層去重的行為就永遠
         # 測不出來。src 每張都不同，就用它派生。
-        body = b"fakepng:" + str(args[0] if args else "").encode()
+        body = _rp.PNG_SIGNATURE + str(args[0] if args else "").encode() + _rp.PNG_END
         return "data:image/png;base64," + _base64.b64encode(body).decode()
 
     # ---- element lookup ----
@@ -2069,7 +2069,7 @@ def test_run_batch_prompt_verify_failure_retries_without_generation():
             ws.time.sleep = old_sleep
         char1_left = h.read_lines("todo_character1.md")
         gen = list(h.gen_calls)
-    assert rc == 0, rc
+    assert rc == ws.RC_ZERO_PROGRESS, rc
     assert len(attempts) == 3, f"verification must retry 3 times: {attempts}"
     assert not gen, f"generation must not run with an unverified prompt: {gen}"
     assert char1_left == ["wanted character"], (
@@ -2160,7 +2160,7 @@ def test_run_batch_undesired_failure_never_generates():
         finally:
             ws.time.sleep = old_sleep
         gen = list(h.gen_calls)
-    assert rc == 0, rc
+    assert rc == ws.RC_ZERO_PROGRESS, rc
     assert len(attempts) == 3, attempts
     assert not gen, f"generation must not run with stale undesired: {gen}"
     print("  PASS\n")
@@ -2175,7 +2175,7 @@ def test_run_batch_resume_from_checkpoint():
         folder = h.dir / "output" / "a"
         folder.mkdir(parents=True)
         for i in (1, 2):                # 2 of 5 already on disk
-            (folder / f"a_{i:04d}_20260101_000000.png").write_bytes(b"x")
+            (folder / f"a_{i:04d}_20260101_000000.png").write_bytes(_rp.PNG_SIGNATURE + _rp.PNG_END)
         _rp.write_progress("P", "a", "", "", "a", 5,
                            generation=ws.GENERATION_IDENTITY)
         rc = _run_batch(FakeBrowserPort())
@@ -2394,7 +2394,7 @@ def _rests_for(durations_h, limit_h, *, prompts=None, images=None,
             folder = h.dir / "output" / "c0"
             folder.mkdir(parents=True)
             for i in range(1, resume_existing + 1):
-                (folder / f"c0_{i:04d}_20260101_000000.png").write_bytes(b"x")
+                (folder / f"c0_{i:04d}_20260101_000000.png").write_bytes(_rp.PNG_SIGNATURE + _rp.PNG_END)
             _rp.write_progress((prompts or ["P"])[0], "c0", "", "", "c0",
                                images, generation=ws.GENERATION_IDENTITY)
         with _fake_clock() as clk:
@@ -3569,7 +3569,7 @@ def test_run_batch_resume_mismatch_emits_event():
         folder = h.dir / "output" / "a"
         folder.mkdir(parents=True)
         for i in (1, 2):
-            (folder / f"a_{i:04d}_20260101_000000.png").write_bytes(b"x")
+            (folder / f"a_{i:04d}_20260101_000000.png").write_bytes(_rp.PNG_SIGNATURE + _rp.PNG_END)
         # 檢查點記的角色一是舊的（＝佇列被改過）→ 四欄不再全等。
         _rp.write_progress("P", "OLD-CHARACTER", "", "", "a", 5,
                            generation=ws.GENERATION_IDENTITY)
@@ -3970,9 +3970,9 @@ def test_a_download_that_brought_back_nothing_usable_writes_no_file(tmp_path):
     for answer in (None, "", "data:image/png;base64", "not a data url"):
         assert ws.download_image(_Answers(answer), "blob:x", target) is False, answer
         assert not target.exists() and not target.parent.exists(), answer
-    good = "data:image/png;base64," + _base64.b64encode(b"PNGDATA").decode()
+    good = "data:image/png;base64," + _base64.b64encode((_rp.PNG_SIGNATURE + _rp.PNG_END)).decode()
     assert ws.download_image(_Answers(good), "blob:x", target) is True
-    assert target.read_bytes() == b"PNGDATA"
+    assert target.read_bytes() == (_rp.PNG_SIGNATURE + _rp.PNG_END)
     print("  PASS\n")
 
 
@@ -5529,7 +5529,6 @@ def test_generate_loop_remembers_every_src_it_saved():
             return f"blob:{counter['n']}"
 
         ws.generate_one_image = _gen
-        ws.download_image_with_retry = lambda *_a, **_k: True
         ws.generate_loop(port, "Alice", _cfg(images_per_character=3),
                          batch_start=0.0, out_dir=h.out_dir(),
                          resume_count=0, refill=None, minimize_fn=None)
@@ -5786,6 +5785,26 @@ def test_the_numeric_setter_says_which_label_it_was_trying():
     assert got is False
     assert "[Steps:]" in buffer.getvalue(), (
         f"每次失敗都要說是哪個標籤：{buffer.getvalue()!r}")
+
+
+def test_browser_restart_clears_only_its_recent_image_history(monkeypatch):
+    monkeypatch.setattr(ws, "_DIGEST_WINDOW", 2)
+    with _RunBatchHarness() as h:
+        h.write_queue("todo_prompt.md", ["P"])
+        h.write_queue("todo_character1.md", ["a", "b", "c"])
+        h.cfg_over["restart_chrome_every_n_characters"] = 2
+        snapshots = []
+
+        def generate(port, name, cfg, batch_start, *, seen_digests, **kwargs):
+            snapshots.append(list(seen_digests))
+            seen_digests.extend(("first", "second", "third"))
+            return cfg["images_per_character"]
+
+        h.patch("generate_loop", generate)
+        port = FakeBrowserPort()
+        port.restart = lambda *_args: None
+        _run_batch(port)
+        assert snapshots == [[], ["second", "third"], []]
 
 
 def test_run_batch_shares_one_seen_set_across_characters():
@@ -9014,7 +9033,7 @@ def test_the_pause_wait_never_touches_the_browser():
 
     # ---- 2. 形狀層 ----
     expected = {
-        '(label or \'\').lower',
+        'file_lock',
         'WEBRUNNER_PAUSE_FILE.exists',
         'WEBRUNNER_PAUSE_FILE.read_text',
         "WEBRUNNER_PAUSE_FILE.read_text(encoding='utf-8').strip",
@@ -10373,7 +10392,7 @@ def test_the_batch_leaves_the_request_file_alone_and_says_so_on_stderr():
 
 
 def test_a_stale_request_file_no_longer_boots_chrome_for_an_empty_queue():
-    """空佇列 ＋ 磁碟上一個舊請求檔 → 批次在**開 Chrome 之前**就回 rc=1。
+    """空佇列 ＋ 磁碟上一個舊請求檔 → 批次在**開 Chrome 之前**就回 rc=0。
 
     `run_preflight` 收的是一個布林值，兩支變體現在餵給它的是
     `mode == RUN_MODE_SINGLE_IMAGE_SERVER`（以前餵的是

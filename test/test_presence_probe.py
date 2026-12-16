@@ -152,7 +152,7 @@ def test_the_presence_loop_skips_the_probe_while_backing_off(monkeypatch):
     monkeypatch.setattr(pp, "probe_smtc_raw_async", fake_raw)
     monkeypatch.setattr(pp, "probe_game_process", lambda: None)
     monkeypatch.setattr(pp, "probe_foreground_music", lambda: None)
-    monkeypatch.setattr(pp, "probe_claude_code", lambda: None)
+    monkeypatch.setattr(pp, "probe_ai_tools", lambda: {})
     pp._smtc_note_outcome(timed_out=True)
     _run(pp.probe_signals_async())
     assert calls == []
@@ -954,7 +954,7 @@ def _claude_cfg(monkeypatch, tmp_path, payload):
 
 def test_claude_detection_defaults_when_the_file_is_absent(monkeypatch, tmp_path):
     monkeypatch.setattr(pp, "RPC_CONFIG_FILE", tmp_path / "nope.json")
-    assert pp._load_claude_detection() == (True, pp._DEFAULT_CLAUDE_PROCESSES)
+    assert pp._ai_detection(pp._load_ai_config(), "claude") == (True, ("claude.exe",))
 
 
 def test_turning_it_off_actually_turns_it_off(monkeypatch, tmp_path):
@@ -964,7 +964,7 @@ def test_turning_it_off_actually_turns_it_off(monkeypatch, tmp_path):
     只會繼續把「正在用 Claude Code」廣播出去。
     """
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"enabled": False}})
-    enabled, _ = pp._load_claude_detection()
+    enabled, _ = pp._ai_detection(pp._load_ai_config(), "claude")
     assert enabled is False
 
 
@@ -975,20 +975,20 @@ def test_probe_returns_none_when_disabled_without_touching_psutil(
     只測「回 None」是不夠的：沒有行程符合時也回 None，兩者分不出來。所以這裡
     讓 `psutil` 一被碰到就爆炸，證明那條路根本沒走到。
     """
-    _claude_cfg(monkeypatch, tmp_path, {"claude": {"enabled": False}})
+    _claude_cfg(monkeypatch, tmp_path, {k: {"enabled": False} for k in pp.AI_TOOLS})
 
     class Boom:
         def __getattr__(self, _name):
             raise AssertionError("關掉了還是去掃了行程")
 
     monkeypatch.setitem(sys.modules, "psutil", Boom())
-    assert pp.probe_claude_code() is None
+    assert pp.probe_ai_tools().get("claude") is None
 
 
 def test_process_names_are_stripped_and_lowercased(monkeypatch, tmp_path):
     _claude_cfg(monkeypatch, tmp_path,
                 {"claude": {"process_names": ["  Claude.EXE ", "Node.exe"]}})
-    _, names = pp._load_claude_detection()
+    _, names = pp._ai_detection(pp._load_ai_config(), "claude")
     assert names == ("claude.exe", "node.exe")
 
 
@@ -996,7 +996,7 @@ def test_junk_entries_are_dropped_but_a_usable_one_still_wins(
         monkeypatch, tmp_path):
     _claude_cfg(monkeypatch, tmp_path,
                 {"claude": {"process_names": [1, None, "", "  ", "X.exe"]}})
-    _, names = pp._load_claude_detection()
+    _, names = pp._ai_detection(pp._load_ai_config(), "claude")
     assert names == ("x.exe",)
 
 
@@ -1008,8 +1008,8 @@ def test_an_all_junk_process_list_keeps_the_defaults_and_says_so(
     效」長得一模一樣。退回預設**並且吭聲**才對。
     """
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": ["", 5]}})
-    enabled, names = pp._load_claude_detection()
-    assert (enabled, names) == (True, pp._DEFAULT_CLAUDE_PROCESSES)
+    enabled, names = pp._ai_detection(pp._load_ai_config(), "claude")
+    assert (enabled, names) == (True, ("claude.exe",))
     assert "process_names" in capsys.readouterr().err
 
 
@@ -1024,7 +1024,7 @@ def test_a_mistyped_opt_out_is_ignored_but_not_silently(
     for bad in ("false", 0, None, []):
         _claude_cfg(monkeypatch, tmp_path, {"claude": {"enabled": bad}})
         capsys.readouterr()
-        enabled, _ = pp._load_claude_detection()
+        enabled, _ = pp._ai_detection(pp._load_ai_config(), "claude")
         assert enabled is True, f"{bad!r} 竟然被當成有效的 boolean"
         assert "claude.enabled" in capsys.readouterr().err, (
             f"{bad!r} 被靜默忽略了——使用者會以為自己關掉了")
@@ -1039,7 +1039,7 @@ def test_an_absent_key_is_not_a_warning(monkeypatch, tmp_path, capsys):
     """
     _claude_cfg(monkeypatch, tmp_path, {"claude": {}})
     capsys.readouterr()
-    assert pp._load_claude_detection() == (True, pp._DEFAULT_CLAUDE_PROCESSES)
+    assert pp._ai_detection(pp._load_ai_config(), "claude") == (True, ("claude.exe",))
     assert capsys.readouterr().err == ""
 
 
@@ -1051,8 +1051,8 @@ def test_broken_or_odd_json_falls_back_without_raising(monkeypatch, tmp_path):
     for payload in ("{ not json", "null", "[]", '{"claude": 5}',
                     '{"claude": null}', ""):
         _claude_cfg(monkeypatch, tmp_path, payload)
-        assert pp._load_claude_detection() == (
-            True, pp._DEFAULT_CLAUDE_PROCESSES), f"payload={payload!r}"
+        assert pp._ai_detection(pp._load_ai_config(), "claude") == (
+            True, ("claude.exe",)), f"payload={payload!r}"
 
 
 def test_undecodable_bytes_fall_back_instead_of_exploding(monkeypatch, tmp_path):
@@ -1064,7 +1064,7 @@ def test_undecodable_bytes_fall_back_instead_of_exploding(monkeypatch, tmp_path)
     path = tmp_path / "presence_rpc.json"
     path.write_bytes(b'{"claude": {"enabled": \xff\xfe false}}')
     monkeypatch.setattr(pp, "RPC_CONFIG_FILE", path)
-    assert pp._load_claude_detection() == (True, pp._DEFAULT_CLAUDE_PROCESSES)
+    assert pp._ai_detection(pp._load_ai_config(), "claude") == (True, ("claude.exe",))
 
 
 def _fake_psutil(monkeypatch, names, *, boom=None):
@@ -1079,6 +1079,9 @@ def _fake_psutil(monkeypatch, names, *, boom=None):
         def __init__(self, name):
             self.info = {"name": name}
 
+        def cmdline(self):
+            return []
+
     class _Fake:
         # `sys.modules` 的值不必真的是 module 物件——`import psutil` 只是把這個
         # 物件綁到那個名字上。用普通類別省掉一個 import。
@@ -1091,11 +1094,79 @@ def _fake_psutil(monkeypatch, names, *, boom=None):
     monkeypatch.setitem(sys.modules, "psutil", _Fake())
 
 
+@pytest.mark.parametrize("processes, expected", [
+    (["AGY.exe", "Claude.exe", "CODEX.EXE"], {"kind": "codex", "name": "Codex"}),
+    (["agy.exe", "claude.exe"], {"kind": "claude", "name": "Claude Code"}),
+    (["agy.exe"], {"kind": "agy", "name": "Agy"}),
+    (["codex-code-mode-host.exe", "node.exe"], None),
+])
+def test_ai_priority_as_tools_close(monkeypatch, tmp_path, processes, expected):
+    _claude_cfg(monkeypatch, tmp_path, {})
+    _fake_psutil(monkeypatch, processes)
+    signals = pp.probe_ai_tools()
+    assert pp.bot_activity_from_signals(signals) == expected
+    assert pp.rpc_activity_from_signals(signals) == expected
+    signals.update(game="Game", music_any={"title": "Song"})
+    assert pp.bot_activity_from_signals(signals) == {"kind": "playing", "name": "Game"}
+    if expected:
+        assert pp.rpc_activity_from_signals(signals) == expected
+
+
+def test_ai_settings_are_independent(monkeypatch, tmp_path):
+    _fake_psutil(monkeypatch, ["codex.exe", "Claude.exe", "custom.exe"])
+    _claude_cfg(monkeypatch, tmp_path, {
+        "codex": {"enabled": False},
+        "agy": {"process_names": [" CUSTOM.exe "]},
+    })
+    assert pp.probe_ai_tools() == {"claude": "Claude Code", "agy": "Agy"}
+
+
+def test_process_tree_excludes_bot_tools_only_from_presence(monkeypatch, tmp_path):
+    import os
+    from types import SimpleNamespace
+
+    _claude_cfg(monkeypatch, tmp_path, {})
+    # Deliberately put the nested child before its parent.
+    procs = [
+        SimpleNamespace(info={"pid": -3, "ppid": -2, "name": "Codex.exe"}),
+        SimpleNamespace(info={"pid": -2, "ppid": os.getpid(), "name": "cmd.exe"}),
+        SimpleNamespace(info={"pid": -4, "ppid": os.getpid(), "name": "agy.exe"}),
+        SimpleNamespace(info={"pid": -5, "ppid": 0, "name": "Claude.exe"}),
+    ]
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(process_iter=lambda attrs: procs))
+    assert pp.probe_ai_tools() == {"claude": "Claude Code"}
+    assert pp.list_running_processes() == ["agy.exe", "claude.exe", "cmd.exe", "codex.exe"]
+
+
+def test_desktop_and_node_detection_require_known_entry_points(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    _claude_cfg(monkeypatch, tmp_path, {})
+    procs = [
+        SimpleNamespace(info={"name": "Antigravity.exe"}),
+        SimpleNamespace(info={"name": "node.exe"}, cmdline=lambda: [
+            "node", r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js"]),
+        SimpleNamespace(info={"name": "node.exe"}, cmdline=lambda: [
+            "node", "app.js", "node_modules/@openai/codex/bin/codex.js"]),
+    ]
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(process_iter=lambda attrs: procs))
+    assert pp.probe_ai_tools() == {"claude": "Claude Code", "agy": "Agy"}
+    _claude_cfg(monkeypatch, tmp_path, {"claude": False, "agy": {"process_names": ["custom.exe"]}})
+    assert pp.probe_ai_tools() == {}
+
+
+def test_boolean_opt_out_is_respected_and_malformed_block_warns(monkeypatch, tmp_path, capsys):
+    _claude_cfg(monkeypatch, tmp_path, {"codex": False, "agy": None})
+    _fake_psutil(monkeypatch, ["codex.exe"])
+    assert pp.probe_ai_tools() == {}
+    assert "agy" in capsys.readouterr().err
+
+
 def test_claude_is_detected_by_the_configured_process_name(
         monkeypatch, tmp_path):
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": ["mine.exe"]}})
     _fake_psutil(monkeypatch, ["explorer.exe", "MINE.EXE", "chrome.exe"])
-    assert pp.probe_claude_code() == "Claude Code", (
+    assert pp.probe_ai_tools().get("claude") == "Claude Code", (
         "行程名比對要不分大小寫——設定值已被轉成小寫，行程名也必須轉")
 
 
@@ -1107,14 +1178,14 @@ def test_an_unrelated_process_list_is_not_a_match(monkeypatch, tmp_path):
     """
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": ["mine.exe"]}})
     _fake_psutil(monkeypatch, ["explorer.exe", "chrome.exe", "mine.exe.bak"])
-    assert pp.probe_claude_code() is None
+    assert pp.probe_ai_tools().get("claude") is None
 
 
 def test_a_process_with_no_name_does_not_crash_the_scan(monkeypatch, tmp_path):
     """`proc.info["name"]` 可能是 None（行程剛結束時很常見）。"""
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": ["mine.exe"]}})
     _fake_psutil(monkeypatch, [None, "", "mine.exe"])
-    assert pp.probe_claude_code() == "Claude Code"
+    assert pp.probe_ai_tools().get("claude") == "Claude Code"
 
 
 def test_a_scan_failure_is_reported_not_swallowed(monkeypatch, tmp_path, capsys):
@@ -1125,8 +1196,10 @@ def test_a_scan_failure_is_reported_not_swallowed(monkeypatch, tmp_path, capsys)
     """
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": ["mine.exe"]}})
     _fake_psutil(monkeypatch, [], boom=RuntimeError("psutil 壞了"))
-    assert pp.probe_claude_code() is None
-    assert "claude scan failed" in capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="psutil 壞了"):
+        pp.list_running_processes()
+    assert pp.probe_ai_tools().get("claude") is None
+    assert "process scan failed" in capsys.readouterr().err
 
 
 def test_no_psutil_means_no_detection_and_no_crash(monkeypatch, tmp_path):
@@ -1137,7 +1210,7 @@ def test_no_psutil_means_no_detection_and_no_crash(monkeypatch, tmp_path):
     """
     _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": ["mine.exe"]}})
     monkeypatch.setitem(sys.modules, "psutil", None)
-    assert pp.probe_claude_code() is None
+    assert pp.probe_ai_tools().get("claude") is None
 
 
 def test_a_non_list_process_names_is_ignored_but_not_silently(
@@ -1150,8 +1223,8 @@ def test_a_non_list_process_names_is_ignored_but_not_silently(
     for bad in ("claude.exe", 5, {"a": 1}, True):
         _claude_cfg(monkeypatch, tmp_path, {"claude": {"process_names": bad}})
         capsys.readouterr()
-        enabled, names = pp._load_claude_detection()
-        assert (enabled, names) == (True, pp._DEFAULT_CLAUDE_PROCESSES)
+        enabled, names = pp._ai_detection(pp._load_ai_config(), "claude")
+        assert (enabled, names) == (True, ("claude.exe",))
         assert "process_names" in capsys.readouterr().err, (
             f"{bad!r} 被靜默忽略了")
 

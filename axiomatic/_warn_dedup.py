@@ -33,8 +33,10 @@ _WARNED: set[str] = set()
 
 
 def warn_once(message: str) -> None:
-    """同一段文字只往 stderr 印一次（理由見模組 docstring）。"""
+    """重複警告只印一次。累積 1024 則後重設，避免動態錯誤訊息無限增長。"""
     if message in _WARNED:
         return
+    if len(_WARNED) >= 1024:
+        _WARNED.clear()
     _WARNED.add(message)
     print(message, file=sys.stderr)

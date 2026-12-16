@@ -45,14 +45,16 @@ import subprocess  # nosec B404
 import sys
 import time
 import traceback
+import tempfile
 from collections.abc import Callable, Container
 from pathlib import Path, PureWindowsPath
 
 from _batch_config import load_batch_config  # permitted passive shared loader
 from _generation_config import (
-    GENERATION_PROFILE, GenerationSettings, require_current_profile,
+    GENERATION_PROFILE, MODELS_ENV, GenerationSettings, require_current_profile,
     require_expected_profile, GenerationProfileChanged, publish_generation_identity,
 )
+from _shared_files import file_lock, atomic_text, replace_retry
 import _run_progress  # permitted passive shared module (resume checkpoint)
 import _queue_consume  # permitted passive shared module (dynamic-consume decisions)
 import _code_fingerprint  # permitted passive shared module (startup code fingerprint)
@@ -60,6 +62,7 @@ import _code_fingerprint  # permitted passive shared module (startup code finger
 # passive shared module, pure stdlib).
 from _supervisor import (  # noqa: E402
     RC_GENERATION_BLOCKED,
+    RC_PROFILE_CHANGED,
     RC_SETUP_INCOMPLETE,
     RC_ZERO_PROGRESS,
     RC_SERVED_ONESHOT,
@@ -137,8 +140,8 @@ PROMPT_FILE = GENERATION_PROFILE.fallback.prompt
 CHARACTER1_FALLBACK_FILE = GENERATION_PROFILE.fallback.character1
 CHARACTER2_FALLBACK_FILE = GENERATION_PROFILE.fallback.character2
 UNDESIRED_FILE = GENERATION_PROFILE.fallback.undesired
-GENERATION_MODELS = (GENERATION_PROFILE.model_candidates
-                     or tuple(load_batch_config()["model_candidates"]))
+GENERATION_MODELS = GENERATION_PROFILE.resolve_models(
+    load_batch_config()["model_candidates"], os.environ.get(MODELS_ENV))
 GENERATION_IDENTITY = GENERATION_PROFILE.identity(GENERATION_MODELS)
 SINGLE_IMAGE_OUTPUT_ROOT = OUTPUT_ROOT / "_oneshot"
 
@@ -1212,27 +1215,32 @@ def claim_liveness_signal() -> int | None:
     write a fourth copy** of `_pid_alive`.
     """
     try:
-        raw = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        raw = ""
-    except (OSError, UnicodeDecodeError):
-        print("cannot read webrunner.pid; conservatively not claiming the liveness signal", file=sys.stderr)
+        with file_lock(WEBRUNNER_PID_FILE):
+            try:
+                raw = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                raw = ""
+            except (OSError, UnicodeDecodeError):
+                print("cannot read webrunner.pid; conservatively not claiming the liveness signal", file=sys.stderr)
+                return None
+            if raw:
+                try:
+                    other = int(raw)
+                except ValueError:
+                    print("webrunner.pid's content is not a number; conservatively not claiming the liveness signal",
+                          file=sys.stderr)
+                    return None
+                if other == os.getpid() or _chrome_slot._pid_alive(other):
+                    return None          # the parent (or another batch) already claimed it -> no-op
+            mine = os.getpid()
+            if not _run_progress.atomic_write_text(WEBRUNNER_PID_FILE, str(mine)):
+                print("cannot write webrunner.pid; no liveness signal this run", file=sys.stderr)
+                return None
+            print(f"  [liveness] no parent process published a liveness signal, this process claims it itself (pid={mine})")
+            return mine
+    except OSError as error:
+        print(f"pid lock failed: {type(error).__name__}", file=sys.stderr)
         return None
-    if raw:
-        try:
-            other = int(raw)
-        except ValueError:
-            print("webrunner.pid's content is not a number; conservatively not claiming the liveness signal",
-                  file=sys.stderr)
-            return None
-        if other == os.getpid() or _chrome_slot._pid_alive(other):
-            return None          # the parent (or another batch) already claimed it -> no-op
-    mine = os.getpid()
-    if not _run_progress.atomic_write_text(WEBRUNNER_PID_FILE, str(mine)):
-        print("cannot write webrunner.pid; no liveness signal this run", file=sys.stderr)
-        return None
-    print(f"  [liveness] no parent process published a liveness signal, this process claims it itself (pid={mine})")
-    return mine
 
 
 def release_liveness_signal(claimed: int | None) -> None:
@@ -1247,15 +1255,20 @@ def release_liveness_signal(claimed: int | None) -> None:
     if claimed is None:
         return
     try:
-        raw = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return
-    if raw != str(claimed):
-        return                   # overwritten by the parent -> that entry is its, let it clean up
-    try:
-        WEBRUNNER_PID_FILE.unlink()
-    except OSError:
-        pass
+        with file_lock(WEBRUNNER_PID_FILE):
+            try:
+                raw = WEBRUNNER_PID_FILE.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                return
+            if raw != str(claimed):
+                return                   # overwritten by the parent -> that entry is its, let it clean up
+            try:
+                WEBRUNNER_PID_FILE.unlink()
+            except OSError:
+                pass
+    except OSError as error:
+        print(f"pid lock failed: {type(error).__name__}", file=sys.stderr)
+        return None
 
 
 def run_with_liveness_signal(entry) -> int:
@@ -1361,46 +1374,49 @@ def wait_if_paused(label: str = "") -> None:
         _run_progress.atomic_write_text(
             WEBRUNNER_PAUSE_FILE, json.dumps(data, ensure_ascii=False))
 
-    is_pair_boundary = "pair" in (label or "").lower()
+    is_pair_boundary = label == "pair boundary"
     announced = False
     warned_unknown = False
     while True:
-        marker = _read_pause() if WEBRUNNER_PAUSE_FILE.exists() else None
-        if marker is None:
+        if not WEBRUNNER_PAUSE_FILE.exists():
             break
-        mode = str(marker.get("mode") or "now").lower()
-        if mode not in PAUSE_MODES:
-            # An unrecognised mode means "pause now", not "no pause": the marker existing
-            # means somebody asked to stop, and failing open when the bot renames a mode (or
-            # a new bot meets an old batch) tells the user the batch is paused while it keeps
-            # running. `ascii()` because the value comes from a file, and stderr on a pipe
-            # uses the locale codec — an unencodable character would make this line raise.
-            if not warned_unknown:
-                print(f"  pause marker has unknown mode {ascii(mode[:40])}; "
-                      "treating it as an immediate pause", file=sys.stderr)
-                warned_unknown = True
-            mode = "now"
-        if mode == "after_current":
-            if is_pair_boundary:
-                marker["mode"] = "now"
-                _write_pause(marker)
-                mode = "now"
-            else:
+        with file_lock(WEBRUNNER_PAUSE_FILE):
+            marker = _read_pause() if WEBRUNNER_PAUSE_FILE.exists() else None
+            if marker is None:
                 break
-        elif mode == "after_pairs":
-            if is_pair_boundary:
-                remaining = marker.get("remaining", 0)
-                if not isinstance(remaining, int):
-                    remaining = 0
-                if remaining > 0:
-                    marker["remaining"] = remaining - 1
+            mode = str(marker.get("mode") or "now").lower()
+            if mode not in PAUSE_MODES:
+                # An unrecognised mode means "pause now", not "no pause": the marker existing
+                # means somebody asked to stop, and failing open when the bot renames a mode (or
+                # a new bot meets an old batch) tells the user the batch is paused while it keeps
+                # running. `ascii()` because the value comes from a file, and stderr on a pipe
+                # uses the locale codec — an unencodable character would make this line raise.
+                if not warned_unknown:
+                    print(f"  pause marker has unknown mode {ascii(mode[:40])}; "
+                          "treating it as an immediate pause", file=sys.stderr)
+                    warned_unknown = True
+                mode = "now"
+            if mode == "after_current":
+                if is_pair_boundary:
+                    marker["mode"] = "now"
                     _write_pause(marker)
+                    mode = "now"
+                else:
                     break
-                marker["mode"] = "now"
-                _write_pause(marker)
-                mode = "now"
-            else:
-                break
+            elif mode == "after_pairs":
+                if is_pair_boundary:
+                    remaining = marker.get("remaining", 0)
+                    if not isinstance(remaining, int):
+                        remaining = 0
+                    if remaining > 0:
+                        marker["remaining"] = remaining - 1
+                        _write_pause(marker)
+                        break
+                    marker["mode"] = "now"
+                    _write_pause(marker)
+                    mode = "now"
+                else:
+                    break
         if not announced:
             print(f"  paused by bot{f' ({label})' if label else ''}; "
                   f"waiting for resume marker removal")
@@ -1652,7 +1668,7 @@ _CHROMEDRIVER_LOG = PROJECT_ROOT / "chromedriver.log"
 _CHROMEDRIVER_LOG_PREV = PROJECT_ROOT / "chromedriver.prev.log"
 # The cap on `chromedriver.log` (see `_trim_chromedriver_log`).
 #
-# **The 64 MB trigger threshold is based on "how much one character's session actually
+# **The 80 MB trigger threshold is based on "how much one character's session actually
 # writes"**, re-measured 2026-09-07:
 # - This file's size depends on **how long a single chromedriver session is** (it is only
 #   cleared at startup). Measured on a session in progress: started 19:18:11, last entry
@@ -1660,9 +1676,8 @@ _CHROMEDRIVER_LOG_PREV = PROJECT_ROOT / "chromedriver.prev.log"
 # - Session length = `images_per_character` ÷ the **actual** image rate. Measured rate 8.0
 #   images/hour (counting the mtimes of `output/**/*.png` over 13 full hours), with
 #   `images_per_character=120` → **one character is 15.0 hours ≈ 28–32 MB**.
-# - So the threshold is 64 MB = twice that amount: a healthy run never triggers it, while
-#   "one session running as long as several characters" (`restart_chrome_every_n_characters=0`,
-#   or the rate dropping to a fraction) is still caught.
+# - The default is now 240 images per character, which at the same rate comes to about
+#   64.5 MiB. The cap is 80 MiB, leaving roughly a quarter of headroom.
 #
 # **The earlier 8 MB was wrong; recorded here so it is not repeated**: its basis was "above the
 # normal single-character amount of 5.4 MB", but that 5.4 MB was the amount **partway through**
@@ -1683,7 +1698,7 @@ _CHROMEDRIVER_LOG_PREV = PROJECT_ROOT / "chromedriver.prev.log"
 #   must be ≥ that window, or after a trim the tail read gets a truncated sliver. 256 KB = 4x.
 # - A post-crash reconciliation wants "the last few WebDriver commands before it died". At the
 #   37 KB/minute re-measured above, 256 KB ≈ the last 7 minutes, enough to see the cause.
-_CHROMEDRIVER_LOG_MAX_BYTES = 64 * 1024 * 1024
+_CHROMEDRIVER_LOG_MAX_BYTES = 80 * 1024 * 1024
 _CHROMEDRIVER_LOG_KEEP_BYTES = 256 * 1024
 
 
@@ -1869,7 +1884,7 @@ def _rotate_chromedriver_log() -> None:
 
     **`.prev` falls under the same disk cap**: each of the two files is at most
     `_CHROMEDRIVER_LOG_MAX_BYTES`, and doubling the combined cap is deliberately accepted — a
-    64 MB cap is only ever reached when something is wrong (measured: about 30 MB per
+    80 MB cap is only ever reached when something is wrong (measured: about 30 MB per
     character), and what the doubling buys is "the next unexplained death has evidence to look
     at". It trims before renaming, so `.prev` always receives an already-capped file.
     """
@@ -2286,10 +2301,6 @@ class QueueDecodeError(RuntimeError):
     (`rapid_fail_giveup_count` = 5 consecutive failures within `rapid_fail_threshold_sec` = 30
     seconds) stops and notifies, so it does not turn into endless respawning.
 
-    A half-write landing right in the middle of a multi-byte character is not hypothetical:
-    `write_todo_characters` **deliberately overwrites in place without an atomic write** so the
-    editor reloads silently (see that function's docstring for why), and queue files are the
-    only class of file in this repo that gives up write atomicity.
     """
 
 
@@ -2361,25 +2372,9 @@ def read_todo_characters(path: Path, *, preserve_blank: bool = False) -> list[st
 
 
 def write_todo_characters(path: Path, entries: list[str]) -> None:
-    """Persist a todo list back to disk, one entry per line.
-
-    It deliberately "overwrites in place" (path.write_text, same inode); **do not** change it
-    back to an os.replace atomic write: users often keep todo_prompt.md open in an IDE to watch
-    the queue drain live, and os.replace swapping the inode makes PyCharm treat it as "the file
-    was deleted and recreated", popping the memory/disk dialog on every pop; overwriting in
-    place lets an open file with no unsaved edits reload silently, with no dialog.
-    The price is giving up atomicity — but todo files are small and writes take milliseconds,
-    so the odds of a hard kill landing exactly in the write window are tiny, and edits coming
-    from the bot are protected by .backup/ + reconcile. The key to resuming after an
-    interruption is the resume checkpoint (webrunner_progress.json), which stays atomic in
-    _run_progress.
-    On-disk contract: a non-empty list is joined with "\n" plus one trailing "\n"; an empty
-    list is written as 0 bytes.
-    What it writes is UTF-8 **without** a BOM: the readers drop a leading BOM, so one pop also
-    removes a BOM the user saved in — that is deliberate, do not make this preserve it."""
-    text = "\n".join(entries)
+    """Publish complete UTF-8 rows, preserving positional blanks in character 2."""
     require_current_profile(GENERATION_PROFILE)
-    path.write_text(text + ("\n" if entries else ""), encoding="utf-8")
+    atomic_text(path, "\n".join(entries) + ("\n" if entries else ""))
 
 
 def reconcile_todo_with_disk(path: Path, remaining: list[str], *,
@@ -2415,11 +2410,16 @@ def reconcile_todo_with_disk(path: Path, remaining: list[str], *,
         # so the bot's _reconstruct_undo_stack / !undo can pick this backup up. discord_bot must
         # not be imported (the webrunner must not import the bot), so the naming is redone here.
         backup_dir = PROJECT_ROOT / ".backup"
+        if path.is_relative_to(PROJECT_ROOT):
+            backup_dir /= path.relative_to(PROJECT_ROOT).parent
         backup_dir.mkdir(parents=True, exist_ok=True)
         ts = time.time()
         stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(ts))
         ms = f"{int(ts * 1000) % 1000:03d}"
-        backup = backup_dir / f"{path.name}.{stamp}.{ms}.bak"
+        filename = f"{path.name}.{stamp}.{ms}{time.time_ns()}.bak"
+        if not _is_single_path_component(filename):
+            raise OSError("unsafe backup name")
+        backup = backup_dir / filename
         backup.write_bytes(raw)
         backup_name = backup.name
     except OSError as error:
@@ -6822,9 +6822,18 @@ def download_image(port, src: str, save_path: Path) -> bool:
     # left to the existing 3 download retries + the consecutive_fail mechanism (symmetric
     # with how transport errors are handled).
     try:
-        payload = base64.b64decode(b64)
+        payload = base64.b64decode(b64, validate=True)
+        if not (payload.startswith(_run_progress.PNG_SIGNATURE)
+                and payload.endswith(_run_progress.PNG_END)):
+            return False
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        save_path.write_bytes(payload)
+        tmp = tempfile.NamedTemporaryFile(dir=save_path.parent, delete=False)
+        try:
+            with tmp:
+                tmp.write(payload)
+            replace_retry(Path(tmp.name), save_path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
     except (ValueError, OSError) as error:
         print(f"  [warn] download_image decode/write failed: "
               f"{type(error).__name__}: {error}")
@@ -7490,8 +7499,10 @@ def check_single_image_request(port, in_band: bool = True) -> bool:
     if not SINGLE_IMAGE_REQUEST_FILE.exists():
         return False
     req: dict = {}
+    raw = None
     try:
-        text = SINGLE_IMAGE_REQUEST_FILE.read_text(encoding="utf-8")
+        raw = SINGLE_IMAGE_REQUEST_FILE.read_bytes()
+        text = raw.decode("utf-8")
         parsed = json.loads(text or "null")
         if isinstance(parsed, dict):
             req = parsed
@@ -7508,9 +7519,13 @@ def check_single_image_request(port, in_band: bool = True) -> bool:
         serve_single_image_request(port, req, in_band=in_band)
     finally:
         try:
-            SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
-        except OSError:
+            with file_lock(SINGLE_IMAGE_REQUEST_FILE):
+                if raw is not None and SINGLE_IMAGE_REQUEST_FILE.read_bytes() == raw:
+                    SINGLE_IMAGE_REQUEST_FILE.unlink(missing_ok=True)
+        except FileNotFoundError:
             pass
+        except OSError as error:
+            print(f"single image cleanup failed: {type(error).__name__}", file=sys.stderr)
     return True
 
 
@@ -7597,12 +7612,19 @@ def _refill_character_fields(port, prompt: str, char1: str, char2: str,
 # skips minimize (used by the no-browser tests).
 
 
+class ConsecutiveFailures(RuntimeError):
+    """The retry budget was exhausted before this pair could return a count."""
+
+
+_DIGEST_WINDOW = 8192  # 最近約 34 組各 240 張的內容，避免長時間批次無限累積。
+
+
 def generate_loop(port, character_name: str, batch_cfg: dict,
                   batch_start: float, out_dir: Path | None = None,
                   resume_count: int = 0, refill: tuple | None = None,
                   minimize_fn=None,
                   seen_srcs: collections.deque | None = None,
-                  seen_digests: set[str] | None = None) -> int:
+                  seen_digests: collections.deque[str] | None = None) -> int:
     count = batch_cfg["images_per_character"]
     inter_delay = batch_cfg["inter_image_delay_sec"]
     gen_max = batch_cfg["generate_max_retries"]
@@ -7663,7 +7685,7 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
     if seen_srcs is None:
         seen_srcs = collections.deque(maxlen=50)
     if seen_digests is None:
-        seen_digests = set()
+        seen_digests = collections.deque(maxlen=_DIGEST_WINDOW)
     if previous_src:
         seen_srcs.append(previous_src)
     duplicate_alert_sent = False
@@ -7888,7 +7910,7 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
                 # misled people: the 2026-08-24 run that gave up on ten images in a row and
                 # spun idle for two hours was a page-state problem (the quota reload wiped the
                 # prompt just filled in), yet the log kept pointing at Chrome.
-                raise RuntimeError(
+                raise ConsecutiveFailures(
                     f"{consecutive_fails} consecutive image failures on "
                     f"`{character_name}` (image {i}/{count}); aborting so the "
                     f"supervisor can respawn Chrome with a fresh session. "
@@ -7901,21 +7923,19 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
             continue
         previous_src = new_src
         seen_srcs.append(new_src)
-        if download_image_with_retry(port, new_src, target, max_retries=dl_max):
-            saved += 1
+        staged = target.with_suffix(".part")
+        if download_image_with_retry(port, new_src, staged, max_retries=dl_max):
             consecutive_fails = 0
             fail_alert_sent = False
-            # Keep the on-disk checkpoint's `saved` in lock-step with the
-            # folder so a sudden kill resumes from the true count (cheap —
-            # one atomic write per inter-image delay). Only on success.
-            _run_progress.update_saved(saved)
             # The content-level line of defence. Two byte-identical images within the same
             # character mean the site served an old result — before 2026-08-27 this had
             # **no symptom at all**, and was only discovered by comparing the hashes of the
             # output folder afterwards. The log line is written every time; the event is
             # emitted once per character (a bad stretch may run to dozens of images in a row,
-            # so do not flood the channel).
-            digest = _file_digest(target)
+            # so do not flood the channel). The image is downloaded to a `.part` file and
+            # only renamed into place once it is known to be unique, so a duplicate never
+            # appears in the folder (whose file count is the authority for resuming).
+            digest = _file_digest(staged)
             if digest and digest in seen_digests:
                 print(f"  [warn] image {i} is byte-identical to one already "
                       f"saved for `{character_name}`; the site served an old "
@@ -7924,37 +7944,14 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
                     duplicate_alert_sent = True
                     emit_event("duplicate_image", character=character_name,
                                image_index=i)
-                # Detecting it is not enough — the duplicate would otherwise **stay in the
-                # folder and still count as an image**, so "120 images" would really hold
-                # only 119 distinct contents, and neither the count nor the files would say
-                # so. On 2026-08-27 one pair was actually caught in production output: the
-                # same character's #0043 (06:50:19) and #0057 (06:57:27), an identical
-                # 1,451,588 bytes, 14 images and 7 minutes apart, with no reaction at all at
-                # the src level (the site minted a new blob URL for the same old image).
-                #
-                # Deleting is an operation that **preserves information**, not destroys it:
-                # what is deleted is the second copy, byte-for-byte identical to the first one
-                # that stays, and the evidence remains (the log + the event + the image that
-                # is kept).
-                #
-                # Why `saved` must be rolled back along with it: **the folder's file count is
-                # the authority for resuming** (`_run_progress.folder_image_stats`). Rolling
-                # back only the count without deleting the file leaves 120 images on disk =
-                # "this character is done", so a resume would not make it up; deleting the
-                # file without rolling back the count leaves the checkpoint's `saved` higher
-                # than reality. Only changing both together keeps them in agreement.
-                try:
-                    target.unlink()
-                except OSError as error:  # pragma: no cover
-                    # `!r` is kept on purpose: only `OSError` can arrive here, and `str()`
-                    # would print that image's full output path.
-                    print(f"  [warn] could not remove the duplicate image: "
-                          f"{error!r}", file=sys.stderr)
-                else:
-                    saved -= 1
-                    _run_progress.update_saved(saved)
-            elif digest:
-                seen_digests.add(digest)
+                staged.unlink(missing_ok=True)
+            else:
+                # Only a unique, complete image may become visible to crash recovery.
+                replace_retry(staged, target)
+                if digest:
+                    seen_digests.append(digest)
+                saved += 1
+                _run_progress.update_saved(saved)
         else:
             snap(port, f"download_failed_{i:04d}")
             # The download goes through an in-page fetch; with the window gone it also just
@@ -7971,7 +7968,7 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
                            phase="download")
                 fail_alert_sent = True
             if consecutive_fails >= fail_abort:
-                raise RuntimeError(
+                raise ConsecutiveFailures(
                     f"{consecutive_fails} consecutive image download "
                     f"failures on `{character_name}` (image {i}/{count}); "
                     "aborting so supervisor can respawn the browser."
@@ -8034,6 +8031,93 @@ def generate_loop(port, character_name: str, batch_cfg: dict,
 # `run_preflight`, before Chrome boot) -> boot -> run_batch -> finally quit+sync.
 
 
+def _queue_paths():
+    return TODO_PROMPT_FILE, TODO_FILE_1, TODO_FILE_2, TODO_UNDESIRED_FILE
+
+
+def _queue_hash(rows):
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _finish_pop(record):
+    """Replay missing writes only if all queue versions still match."""
+    require_current_profile(GENERATION_PROFILE)
+    require_expected_profile(GENERATION_IDENTITY)
+    if record.get("generation") != GENERATION_IDENTITY:
+        raise GenerationProfileChanged("pending queue pop belongs to a different profile")
+    changes = record["committing"]
+    position = record.get("position")
+    if (not isinstance(changes, list) or len(changes) != len(_queue_paths())
+            or type(position) is not int or position < 0 or "next" not in record
+            or (record["next"] is not None and not isinstance(record["next"], dict))):
+        raise GenerationProfileChanged("invalid pending queue pop")
+    edits = []
+    for index, (path, change) in enumerate(zip(_queue_paths(), changes, strict=True)):
+        if change is None:
+            continue
+        if not isinstance(change, (list, tuple)) or len(change) != 2:
+            raise GenerationProfileChanged(f"invalid pending pop for {path.name}")
+        before, after = change
+        current = read_todo_characters(path, preserve_blank=index == 2)
+        digest = _queue_hash(current)
+        if digest == after:
+            continue
+        if digest != before or position >= len(current):
+            raise GenerationProfileChanged(f"pending pop conflicts with edits to {path.name}")
+        current.pop(position)
+        if _queue_hash(current) != after:
+            raise GenerationProfileChanged(f"invalid pending pop for {path.name}")
+        edits.append((path, current))
+    for path, rows in edits:
+        write_todo_characters(path, rows)
+    if record["next"]:
+        atomic_text(_run_progress.PROGRESS_FILE, json.dumps(record["next"], ensure_ascii=False))
+    else:
+        _run_progress.clear_progress()
+
+
+def _commit_pop(real, decision, skip):
+    with file_lock(TODO_FILE_1):
+        current = tuple(
+            read_todo_characters(path, preserve_blank=index == 2) if fallback else
+            reconcile_todo_with_disk(path, rows, preserve_blank=index == 2)
+            for index, (path, rows, fallback) in enumerate(zip(_queue_paths(), real, decision.fb))
+        )
+        # An insertion can move the completed row behind a new front. Journal
+        # the original pop so replay refuses the edit before touching any file.
+        if current != real:
+            expected = _queue_consume.consume(real, decision.batch, skip)
+            displaced = any(
+                original != rest and rows[skip:skip + 1] != original[skip:skip + 1]
+                and original[skip] in rows[skip + 1:]
+                for original, rest, rows in zip(real, expected, current, strict=True)
+            )
+            if displaced:
+                current = real
+        remaining = _queue_consume.consume(current, decision.batch, skip)
+        changes = []
+        for rows, rest, original in zip(current, remaining, real):
+            if len(original) <= skip or rows == rest:
+                changes.append(None)
+            else:
+                changes.append((_queue_hash(rows), _queue_hash(rest)))
+        record = {"committing": changes, "position": skip, "generation": GENERATION_IDENTITY,
+                  "next": _run_progress.after_pop(skip)}
+        atomic_text(_run_progress.PROGRESS_FILE, json.dumps(record, ensure_ascii=False))
+        _finish_pop(record)
+        labels = ("prompt", "char1", "char2", "undesired")
+        for label, path, change, rest in zip(labels, _queue_paths(), changes, remaining):
+            if change:
+                print(f"  popped {label} entry; {len(rest)} remaining in {path.name}")
+
+
+def _recover_pending_pop():
+    with file_lock(TODO_FILE_1):
+        record = _run_progress.read_progress()
+        if record and "committing" in record:
+            _finish_pop(record)
+
+
 def read_queues():
     require_current_profile(GENERATION_PROFILE)
     require_expected_profile(GENERATION_IDENTITY)
@@ -8066,6 +8150,8 @@ def read_queues():
         fb_text = read_text_safe(UNDESIRED_FILE)
         if fb_text:
             eff_u, fb_u = [fb_text], True
+    if real_2 and len(real_2) < max(len(real_p), len(real_1), len(real_u)):
+        eff_2.append(read_text_safe(CHARACTER2_FALLBACK_FILE))
     return ((real_p, real_1, real_2, real_u),
             (eff_p, eff_1, eff_2, eff_u),
             (fb_p, fb_1, fb_2, fb_u))
@@ -8101,7 +8187,7 @@ def parse_run_mode(argv) -> str:
 def run_preflight(oneshot_pending: bool) -> bool:
     """Read the four queues, print the run preview, and return
     True if there is work (or a pending one-shot). False (caller
-    returns rc=1) when nothing to do — checked BEFORE Chrome boot.
+    returns rc=0) when nothing to do — checked BEFORE Chrome boot.
 
     The source of `oneshot_pending` changed in pass 3 (2026-09-12): both variants now feed it
     `mode == RUN_MODE_SINGLE_IMAGE_SERVER` (the **declared** mode), no longer
@@ -8117,8 +8203,15 @@ def run_preflight(oneshot_pending: bool) -> bool:
     child process never sees the flag either). A rename would make it raise `TypeError` at
     run time, at an entry point that is only reached when someone runs it by hand.
     """
+    if not oneshot_pending:
+        _recover_pending_pop()
     real0, eff0, fb0 = read_queues()
     preview_pairs = pair_todos(*eff0)
+    if not fb0[0]:
+        for index, prompt in enumerate(real0[0]):
+            if _queue_consume.is_end_marker(prompt):
+                preview_pairs = preview_pairs[:index]
+                break
     if not preview_pairs and not any(real0) and not oneshot_pending:
         print("no entries in todo_prompt / todo_character1 / todo_character2; nothing to do")
         return False
@@ -8253,9 +8346,12 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
     # are assigned (during setup).
     total_saved = 0
     produced = 0
+    attempted = 0
+    new_saved = 0
+    in_flight = None
     # Shared by the whole browser session (see the comment in `generate_loop` for why).
     session_srcs: collections.deque[str] = collections.deque(maxlen=50)
-    session_digests: set[str] = set()
+    session_digests: collections.deque[str] = collections.deque(maxlen=_DIGEST_WINDOW)
     try:
         # Full setup (login → model → characters → resolution → sampler →
         # minimize). Extracted into `_setup_session` so the mid-run Chrome
@@ -8326,13 +8422,18 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
         # Under the dynamic model `len(pairs)` differs every turn; the post-loop event needs a
         # notion of "the number of pairs this round went through", represented by the current
         # pairs count computed on the last turn.
+        _recover_pending_pop()
         last_pairs_len = len(pair_todos(*read_queues()[1]))
-        # Set True when an `end` sentinel in the main prompt queue stops the
-        # run early; lets the post-loop code skip the zero-save backstop and
-        # exit rc=0 (clean finish, no supervisor respawn).
         end_sentinel_hit = False
         while True:
-            wait_if_paused("pair boundary")
+            prog = _run_progress.checkpoints().get(skip)
+            resuming = False
+            if prog and not attempted:
+                initial_real, initial_eff, initial_fb = read_queues()
+                initial = _queue_consume.decide(*initial_real, *initial_eff, *initial_fb, skip, produced)
+                resuming = initial.batch and _run_progress.matches(
+                    prog, *initial.batch, generation=GENERATION_IDENTITY)
+            wait_if_paused("resuming" if resuming else "pair boundary")
             # When this character starts counting, for the scheduled rest to estimate "how
             # long the next character takes" when it finishes. Placed after the boundary
             # pause: time spent paused between two characters belongs to neither. A turn that
@@ -8371,19 +8472,19 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                 print(f"  encountered 'end' sentinel at cursor {skip} "
                       f"({len(pairs)} pair(s) this read); stopping run "
                       f"(later pairs skipped)")
-                # Remove the first end line from the re-read real_p and write it back (real_p
-                # is the disk content at this moment, equivalent to reconciling first).
-                for idx, rp in enumerate(real_p):
-                    if _queue_consume.is_end_marker(rp):
-                        real_p.pop(idx)
-                        write_todo_characters(TODO_PROMPT_FILE, real_p)
-                        print(f"  consumed 'end' line; "
-                              f"{len(real_p)} prompt entr"
-                              f"{'y' if len(real_p) == 1 else 'ies'}"
-                              f" remain in {TODO_PROMPT_FILE.name}")
-                        break
+                if attempted and total_saved == 0:
+                    break
+                with file_lock(TODO_FILE_1):
+                    current = read_todo_characters(TODO_PROMPT_FILE)
+                    if skip >= len(current) or not _queue_consume.is_end_marker(current[skip]):
+                        continue
+                    current.pop(skip)
+                    write_todo_characters(TODO_PROMPT_FILE, current)
+                    print(f"  consumed 'end' line; {len(current)} prompt entries "
+                          f"remain in {TODO_PROMPT_FILE.name}")
                 end_sentinel_hit = True
                 break
+            attempted += 1
             char_name = character_folder_name(entry1) if entry1 else character_folder_name(entry2)
             print(f"\n=== {char_name} ===")
             # Code drift check at the character boundary (purely diagnostic, changes no
@@ -8509,17 +8610,9 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
             # — count / inter_delay must stay stable for the 240-image loop).
             batch_cfg = load_batch_config()
             target_count = batch_cfg["images_per_character"]
-            # Resume an interrupted character. Only the FIRST pending pair of
-            # this run could have been mid-flight last time (later pairs never
-            # started). In the dynamic model that's `produced == 0 and skip == 0`
-            # (the very first batch actually generated this run, before any pop
-            # or retained-skip). If the saved checkpoint describes exactly this
-            # pair (prompt unchanged), continue its existing output folder
-            # instead of regenerating from image 1. Any queue edit → no match.
             resume_dir: Path | None = None
             resume_count = 0
-            if produced == 0 and skip == 0:
-                prog = _run_progress.read_progress()
+            if prog or not produced:
                 # `folder` has to be validated separately — `matches()` only compares the
                 # four identity fields and never looks at it. This used to be a plain
                 # `OUTPUT_ROOT / prog["folder"]`, and all six ways of breaking it (field
@@ -8578,14 +8671,10 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                                reason="bad_folder")
                 else:
                     existing, _ = _run_progress.folder_image_stats(cand)
-                    # The file count on disk is the authority, but the checkpoint's saved is
-                    # the backup: right after a hard kill the folder listing may briefly
-                    # disagree (antivirus locking files and the like), so take the larger of
-                    # the two, capped at the target.
                     stored_saved = prog.get("saved", 0)
                     if not isinstance(stored_saved, int) or stored_saved < 0:
                         stored_saved = 0
-                    effective = min(max(existing, stored_saved), target_count)
+                    effective = min(existing, target_count)
                     if not cand.exists():
                         # The folder the checkpoint points to is gone — most commonly the
                         # user cleared output/ themselves. If saved>0, some work really was
@@ -8624,7 +8713,9 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
             # tracks how many are done. Cleared on a successful pop below.
             _run_progress.write_progress(prompt_entry, entry1, entry2,
                                          undesired_entry, out_dir.name,
-                                         target_count, generation=GENERATION_IDENTITY)
+                                         target_count, generation=GENERATION_IDENTITY,
+                                         saved=resume_count, position=skip)
+            in_flight = (out_dir, resume_count)
             saved = generate_loop(port, char_name, batch_cfg,
                                      iter_batch_start, out_dir=out_dir,
                                      resume_count=resume_count,
@@ -8633,101 +8724,16 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                                      minimize_fn=minimize_fn,
                                      seen_srcs=session_srcs,
                                      seen_digests=session_digests)
+            in_flight = None
+            new_saved += max(0, saved - resume_count)
             total_saved += saved
             produced += 1
             print(f"  saved {saved}/{target_count} images")
 
-            # Pop consumed entries only when the target was (near) fully saved.
-            # Don't touch fallback files — prompt.md / character2.md /
-            # undesired.md are persistent defaults, not one-shot queue entries.
-            #
-            # CRITICAL — padding-aware pop. `pair_todos` pads a SHORTER list by
-            # repeating its LAST entry, so e.g. todo_prompt=[P] paired with
-            # todo1=[a,b,c] yields prompt column [P,P,P]. That last remaining
-            # entry is still needed by every later (padded) pair, so popping it
-            # the moment its first occurrence completes drains the short queue
-            # ahead of the long one. On a mid-run cancel the file is then left
-            # emptied (count mismatch) and a restart falls back to prompt.md for
-            # the rest. Guard: only pop the cursor entry when it's NOT a padded
-            # tail repeat (cursor index < len-1) OR this is the final batch
-            # (nothing left to reuse the tail). `should_pop_at` captures that
-            # (skip==0 reduces exactly to the old `_can_pop` front-pop).
-            is_last = (len(pairs) - skip) <= 1
-            # A returning generate_loop walked the FULL image count (it only
-            # raises on a renderer crash / consecutive_fail_abort, both of
-            # which bypass this pop via main()'s outer except), so the
-            # character is finished. Requiring an exact `saved == target` was
-            # too strict: one scattered transient generate/download miss left
-            # saved at e.g. 239/240, the entry was retained, and the whole
-            # character silently regenerated next run — the probabilistic
-            # queue desync. Pop once saved clears `min_save_ratio` of target
-            # (floored at 1 so a zero-save run never pops — that's the rc=3
-            # backstop). 1.0 restores the old exact-target behavior.
             min_save_ratio = batch_cfg["min_save_ratio"]
             pop_threshold = max(1, math.ceil(target_count * min_save_ratio))
             if saved >= pop_threshold:
-                # Under the dynamic model "disk" is the authority: every turn already
-                # re-reads with read_queues() at the start, so real_* is the disk content at
-                # this moment. reconcile_todo_with_disk is run once more before the pop to
-                # keep the existing "external edit → back up the original disk content, disk
-                # wins" semantics (the reconcile here is mostly a no-op, since real_* was just
-                # read; but if it was changed again during the minutes generate_loop ran,
-                # this reconcile catches it and backs it up).
-                # Only "real queue files" are reconciled / popped: in fallback mode
-                # (prompt.md / character2.md / undesired.md) the corresponding todo_*.md is an
-                # empty file, necessarily different from the in-memory [fallback], so an
-                # unconditional reconcile would misjudge every character as externally
-                # modified and write redundant empty backups. The guard condition matches the
-                # pop below.
-                def _pop_cursor(path, disk_list, entry, is_fb,
-                                reuse_tail=True, preserve_blank=False):
-                    """Pop a single queue at the cursor position. disk_list is the disk
-                    content at this moment (the real_* read_queues just read). Returns (new
-                    list, whether it really popped)."""
-                    if is_fb:
-                        return disk_list, False
-                    cur = reconcile_todo_with_disk(
-                        path, disk_list, preserve_blank=preserve_blank)
-                    if not cur:
-                        return cur, False
-                    if (reuse_tail and not _queue_consume.should_pop_at(
-                            len(cur), skip, is_last)):
-                        return cur, False
-                    ri = _queue_consume.pop_index(len(cur), skip)
-                    # front-match guard: pop only when the entry at the cursor position
-                    # equals the entry just consumed; otherwise (the user reordered / deleted
-                    # it) skip, without overwriting the edit.
-                    if cur[ri] != entry:
-                        return cur, False
-                    cur.pop(ri)
-                    write_todo_characters(path, cur)
-                    return cur, True
-                new_p, popped = _pop_cursor(TODO_PROMPT_FILE, real_p,
-                                            prompt_entry, fb_p)
-                if popped:
-                    print(f"  popped prompt entry; {len(new_p)} remaining in "
-                          f"{TODO_PROMPT_FILE.name}")
-                new_1, popped = _pop_cursor(TODO_FILE_1, real_1, entry1, fb_1)
-                if popped:
-                    print(f"  popped char1 entry; {len(new_1)} remaining in "
-                          f"{TODO_FILE_1.name}")
-                # Real Character 2 queue entries are one-shot. Do not retain
-                # and pad its last entry into later Character 1 batches.
-                new_2, popped = _pop_cursor(
-                    TODO_FILE_2, real_2, entry2, fb_2, reuse_tail=False,
-                    preserve_blank=True)
-                if popped:
-                    print(f"  popped char2 entry; {len(new_2)} remaining in "
-                          f"{TODO_FILE_2.name}")
-                new_u, popped = _pop_cursor(TODO_UNDESIRED_FILE, real_u,
-                                            undesired_entry, fb_u)
-                if popped:
-                    print(f"  popped undesired entry; {len(new_u)} remaining in "
-                          f"{TODO_UNDESIRED_FILE.name}")
-                # Character done & popped — drop the resume checkpoint so the
-                # next run doesn't mistake a finished pair for one in progress
-                # (critical when adjacent pairs share identical prompts).
-                _run_progress.clear_progress()
+                _commit_pop(real, decision, skip)
             else:
                 # Below the threshold: no pop; keep this entry at the front and move the
                 # cursor past it (retried in the next run).
@@ -8853,6 +8859,8 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                 emit_event("chrome_restart", character=char_name,
                            chars_completed=chars_completed)
                 port.restart(email, password)
+                session_srcs.clear()
+                session_digests.clear()
                 # Fresh blank page → force the next pair to re-fill every field
                 # (the per-pair diff against prev_* would otherwise skip an
                 # unchanged value and leave the new session's field empty).
@@ -8876,7 +8884,7 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                        stopped_by_end=True,
                        elapsed_sec=round(
                            time.monotonic() - schedule_start_mono, 1))
-        elif produced > 0 and total_saved == 0:
+        elif attempted and total_saved == 0:
             # rc=3 backstop: at least one character was actually attempted (produced>0) yet
             # 0 files were saved — a dead page not recognised as a crash interstitial (logged
             # out / React not mounted / maintenance). Returning 0 would make the supervisor
@@ -8886,7 +8894,7 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                   "a broken session; exiting non-zero so supervisor respawns.",
                   file=sys.stderr)
             emit_event("critical_error",
-                       message=f"attempted {produced} character(s) but saved 0 "
+                       message=f"attempted {attempted} character(s) but saved 0 "
                                f"images (broken session)")
             return RC_ZERO_PROGRESS
         else:
@@ -8896,7 +8904,10 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
                        total_pairs=last_pairs_len,
                        elapsed_sec=round(
                            time.monotonic() - schedule_start_mono, 1))
-    except (GenerationBlockedError, GenerationProfileChanged) as error:
+    except GenerationProfileChanged as error:
+        print(f"generation profile changed: {error}", file=sys.stderr)
+        return RC_PROFILE_CHANGED
+    except GenerationBlockedError as error:
         # The site blocks generation and retrying will get nowhere → stop cleanly, and do
         # **not** let the supervisor respawn.
         # The event deliberately does not carry the dialog's raw text: that is the site's raw
@@ -8927,7 +8938,11 @@ def run_batch(port, email, password, *, setup_fn, minimize_fn,
         # never reaches the rapid-fail gate.
         # A crash after images were saved still blows up as before: that is the case that
         # really should respawn indefinitely.
-        if produced > 0 and total_saved == 0:
+        if in_flight:
+            folder, already_saved = in_flight
+            existing, _ = _run_progress.folder_image_stats(folder)
+            new_saved += max(0, existing - already_saved)
+        if (produced or isinstance(error, ConsecutiveFailures)) and new_saved == 0:
             print("WARN: run produced no images at all before aborting; "
                   "exiting rc=3 so the supervisor can count zero-progress "
                   "runs.", file=sys.stderr)

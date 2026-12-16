@@ -271,6 +271,10 @@ class _RaisesOnRead:
         self._error = error
         self.unlinked = 0
 
+    def resolve(self):
+        import tempfile
+        return Path(tempfile.gettempdir()) / f"pid-reader-{id(self)}.pid"
+
     def exists(self) -> bool:
         return True
 

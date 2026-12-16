@@ -469,20 +469,12 @@ def _atomic_write_config(raw: dict) -> None:
     # 案是明擺著給人手動編輯的。寫進去之後才發現等於資料已經壞在磁碟上，所以擋在寫入
     # 這一側。呼叫端傳的值本來就該先過 `_coerce_*`／bot 的 `_parse_cfg_*`，走到這裡還
     # 帶著 inf/nan 表示驗證被繞過了，此時丟 `ValueError` 比默默寫壞檔案好。
-    _BATCH_CONFIG_TMP.write_text(
-        json.dumps(raw, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
     try:
-        os.replace(_BATCH_CONFIG_TMP, BATCH_CONFIG_FILE)
-    except OSError:
-        # `os.replace` only removes the temp on success; clean up then re-raise
-        # so the caller still sees the failure.
-        try:
-            _BATCH_CONFIG_TMP.unlink()
-        except OSError:
-            pass
-        raise
+        from _shared_files import atomic_text
+    except ImportError:
+        from ._shared_files import atomic_text
+    atomic_text(BATCH_CONFIG_FILE,
+                json.dumps(raw, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def save_batch_config(updates: dict) -> dict:

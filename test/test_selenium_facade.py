@@ -1106,8 +1106,6 @@ _EXCEPTION_REPR_EXEMPT: dict[tuple, tuple[int, str]] = {
      ("OSError", "UnicodeDecodeError", "json.JSONDecodeError"), "error"): (
         1, "三種都是讀檔／解析 JSON 的例外，`args` 非空；`str(OSError)` 會印出"
            "請求檔的完整路徑。"),
-    ("_webrunner_shared.py", "generate_loop", ("OSError",), "error"): (
-        1, "刪除重複圖檔的 `unlink()`；`str()` 會印出那張圖的完整輸出路徑。"),
     # 隔離驗證的本體（2026-10-01 從 selenium 變體搬進共用模組，兩個變體共用，§8.222 G1）。
     ("_webrunner_shared.py", "run_setup_verification", ("Exception",), "err"): (
         1, "try 裡只有 `credentials()`（兩個變體都是 `read_credentials(AUTH_FILE)`）："

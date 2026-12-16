@@ -39,7 +39,7 @@
 | --- | --- |
 | `axiomatic/discord_bot.py` | 意圖層（模組名是歷史遺留，它不綁任何平台）：指令樹與文字相容層、身分閘、佇列編輯、webrunner 監督、單張產圖佇列、Dorossi 編排、presence 與背景任務 |
 | `axiomatic/_webrunner_shared.py` | 瀏覽器流程核心，不 import 任何 driver：DOM 操作、佇列 I/O、輸出資料夾分配、產圖迴圈、單圖服務、`run_batch` |
-| `axiomatic/_generation_config.py`、`axiomatic/_batch_config.py`、`_bot_config.py`、`_queue_consume.py`、`_run_progress.py`、`_supervisor.py`、`_chrome_slot.py`、`_code_fingerprint.py`、`_warn_dedup.py`、`_process_job.py`、`_webrunner_location.py` | 無狀態的共用模組：設定載入、佇列消耗決策、續跑檢查點、退避與單一實例鎖、跨行程瀏覽器槽鎖、程式碼指紋、警告去重（允許當第三通道的完整清單以 `CLAUDE.md`「Module boundaries」為準） |
+| `axiomatic/_generation_config.py`、`axiomatic/_batch_config.py`、`_bot_config.py`、`_queue_consume.py`、`_run_progress.py`、`_supervisor.py`、`_chrome_slot.py`、`_code_fingerprint.py`、`_warn_dedup.py`、`_process_job.py`、`_webrunner_location.py`、`_shared_files.py` | 無狀態的共用模組：設定載入、佇列消耗決策、續跑檢查點、退避與單一實例鎖、跨行程瀏覽器槽鎖、程式碼指紋、警告去重、跨行程檔案鎖與原子寫入（`file_lock`／`atomic_text`／`replace_retry`）（允許當第三通道的完整清單以 `CLAUDE.md`「Module boundaries」為準） |
 | `axiomatic/_process_control.py`、`_gui_control.py`、`_external_apis.py`、`_help_strings.py`、`_bot_prompts.py`、`dorossi_backend.py`、`_dorossi_gemini.py`、`presence_probe.py`、`discord_rpc.py`、`_resource_report.py`、`_reply_card.py`、`_reply_pager.py`、`_reply_confirm.py`、`_deepseek_chat.py` | bot 專屬模組：行程探查與終止、桌面自動化門面、外部圖庫／web API、說明文字資料、外部化 prompt 載入、Dorossi 後端與工作階段、Gemini CLI 串流與用量解析、本機狀態探測、本機 Rich Presence、依角色分組的行程數與資源占用（`/proc usage`，只讀作業系統行程表，只回數字與角色代號、不組送出字串）、回覆的卡片原語與分頁回覆（見 §4「回覆版面」）、獨立的單輪公開聊天與附圖驗證（見 §4「公開聊天」） |
 | `axiomatic/_chat_platform.py`、`_telegram_transport.py`、`_platform_runtime.py` | bot 專屬的對話平台層：介接接縫（身分映射、能力旗標——含 `slash_commands` 與 `buttons`，每個 transport 都明寫——、送出引數正規化與嵌入訊息攤平、沒有斜線選單時的指令提示改寫、transport 註冊表）、逐平台 transport（一個平台一個 `_*_transport.py`）、行程的平台身分與它自己的狀態／鎖／記錄檔位置 |
 | `start_platforms.py`、`start_discord_bot.py`、`start_webrunner.py`、`run_batch.py`、`install_autostart.py`、`wake_autostart.py` | repo 根目錄的啟動器：把每個開著的平台各起一個受監督行程、單一平台的監督迴圈（`--platform`）、批次監督迴圈、一鍵批次入口、Windows 工作排程器自動啟動的註冊與手動叫醒 |
@@ -77,7 +77,7 @@
   `webrunner_progress.json`、`webrunner_generation.json`。
 - **webrunner 回傳碼**：`0` 乾淨收工、`1` 無事可做、`2` session setup 失敗、`3` 零產出
   （`RC_ZERO_PROGRESS`）、`4` 被擋住不重生（`RC_GENERATION_BLOCKED`）、`5` 設定／憑證
-  還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）。常數在 `_supervisor.py`。
+  還沒填（`RC_SETUP_INCOMPLETE`，同樣不重生）、`6` 單圖伺服器收工（`RC_SERVED_ONESHOT`，批次監督者重生並計入零產出閘）、`7` 生成設定讀不到或在執行中被換掉（`RC_PROFILE_CHANGED`，不重生、等人處理；上游用 6，這裡 5 與 6 已經有主）。常數在 `_supervisor.py`。
 - **bot 回傳碼**：`3` 已經有另一個實例在跑（`RC_ALREADY_RUNNING`）、`5` 設定還沒填
   （`RC_SETUP_INCOMPLETE`，非預設平台「沒有可用的 transport」也走這個碼）。兩者都讓
   監督啟動器直接收工，不進退避重試（`child_exit_is_fatal`）——否則一個沒設定好的平台
@@ -104,7 +104,10 @@
 1. **批次產圖（`/run`）**：bot 取瀏覽器槽鎖（`_chrome_slot`）→ 清掃既有實例 → spawn webrunner、
    寫 `webrunner.pid`、放鎖 → `_watch_for_fallback` 監督 → webrunner `main()` →
    `run_preflight` → 建立 driver、登入與設定 → `ws.run_batch`：每個角色重讀四條佇列 →
-   `_queue_consume.decide` → `generate_loop` → 達門檻才 pop 佇列 → `emit_event` 寫
+   `_queue_consume.decide` → `generate_loop`（圖先下載成 `.part`，確認不是重複的才改名進資料夾）→
+  達門檻才 pop 佇列（`_commit_pop`：在 `todo_character1` 的檔案鎖裡先把「要改哪幾條、改前改後的雜湊」
+  記進 `webrunner_progress.json`，再寫佇列；中途被砍時下一輪由 `_recover_pending_pop` 只補還沒寫的，
+  佇列在那之間被人改過就拒絕而不是蓋掉）→ `emit_event` 寫
    `events.ndjson` → bot `_event_watcher` / `_handle_event` 回報頻道。設定階段的
    `configure_sampler_settings` 套用啟動時載入的 `GenerationProfile`。
    `generation_config.json` 以 `active_profile` 選擇模型候選、產圖設定、todo 與 fallback 路徑，
@@ -117,7 +120,10 @@
    批次並重啟所有平台行程及批次入口；程序間的預期識別與 `webrunner_generation.json`
    防止新舊設定合作。明確無效的設定停止啟動，缺檔則沿用預設。
    `active_profile` 是持久的預設值；`wake_autostart.py --profile NAME` 只管那一次叫醒，
-   不改寫設定檔。它驗證 NAME 與已註冊工作、確認本專案的 bot、批次與監督者已停止，再替
+   不改寫設定檔。不指定（或指定的就是預設）時，若本專案已有行程在跑，會先確認它們也用目前的
+   預設（`_uses_current_default`：覆寫變數、啟動後設定檔沒被改過），確認不了就不叫醒。批次監督者
+   在啟動時決定一次版本與模型清單（`/launcher start` 由 bot 以 `--profile`／`--models-json` 交棒），
+   每次重生都經 `stream_child(extra_env=...)` 帶給子行程。指定非預設時，它驗證 NAME 與已註冊工作、確認本專案的 bot、批次與監督者已停止，再替
    每一筆要叫醒的工作的監督者原子寫一個一次性選擇檔（`_supervisor.write_generation_selection`；
    批次一份、bot 一個平台一份，120 秒時效），然後叫醒。排程器不轉送呼叫端環境，所以經由
    磁碟交棒：每支監督者拿到單一實例鎖之後讀掉並刪除自己那一份
@@ -198,7 +204,9 @@
   `_owner_detail` 單一決策點；憑證值在任何表面都不得送出（「Secrecy」）。
 - 所有中文使用台灣繁體詞彙，由 `test/test_language.py` 守門（「Language」）。各生成 profile 的佇列與備援提示詞是使用者資料，掃描時依 `generation_config.json` 與範例設定排除其路徑，包含尚未啟用的 profile。
 - Windows 上不得用 `os.kill(pid, 0)` 判斷行程存活（「Windows PID liveness」）。
-- 跨行程檔案一律同目錄暫存檔 → `os.replace` 原子寫入，todo 佇列是刻意的例外（「Atomic writes for cross-process files」）。
+- 跨行程檔案一律同目錄暫存檔 → `os.replace` 原子寫入（「Atomic writes for cross-process files」）。todo 佇列現在也走
+  `_shared_files.atomic_text`，並在 `file_lock` 裡讀改寫，取代原本「就地覆寫」的例外；同一份檔案的讀改寫兩側
+  （bot 的佇列編輯與批次的 pop）共用 `todo_character1` 那一把鎖。
 - 文字 I/O 一律明寫 `encoding="utf-8"`，產生 Python 子行程時同時設定 `PYTHONIOENCODING`（「Text I/O always names its encoding」）。
 - 每次變更：冒煙 import、新斜線指令同步五份文件、`requirements.txt` 只設下限不釘版本、保留直譯器
   探索順序（「Definition of Done」）。

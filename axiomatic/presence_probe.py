@@ -2,14 +2,14 @@
 presence_probe.py — 從本機 OS 抓「正在玩什麼遊戲 / 正在聽什麼音樂」，
 讓 Discord bot 即使在目標使用者隱身時也能鏡像出有意義的狀態。
 
-只回報遊戲跟音樂兩種 activity；前景視窗只在嚴格的音樂標題 pattern
+回報遊戲、音樂與啟用的 AI 工具；前景視窗只在嚴格的音樂標題 pattern
 （例如 `<曲名> - <歌手> - YouTube Music`）會被當訊號用，其他一般視窗
 標題不會被當成 activity。
 
 公開介面：
     probe_signals_async()
         → 一次抓齊所有 presence 訊號（game / music_strict / music_any /
-          claude），再交給 bot_activity_from_signals /
+          codex / claude / agy），再交給 bot_activity_from_signals /
           rpc_activity_from_signals 兩個純函式各自組裝成 activity。
 
 設定檔：
@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import queue
 import re
 import sys
 import time
@@ -29,10 +31,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 GAMES_FILE = PROJECT_ROOT / "presence_games.json"
 MUSIC_FILE = PROJECT_ROOT / "presence_music.json"
 # 與 discord_rpc.py 共讀同一個檔，但彼此不互相 import（兩個被動 reader）：
-# 這裡只取 `claude` 區塊決定「要不要偵測 Claude Code、偵測哪些 exe」，
+# 這裡讀取各工具區塊決定「要不要偵測、偵測哪些 exe」，
 # discord_rpc 取 client_id / kinds 等「怎麼顯示」。
 RPC_CONFIG_FILE = PROJECT_ROOT / "presence_rpc.json"
-_DEFAULT_CLAUDE_PROCESSES = ("claude.exe",)
+# 插入順序就是兩個顯示位置共用的優先序。
+AI_TOOLS = {"codex": "Codex", "claude": "Claude Code", "agy": "Agy"}
 
 # 「這個鍵根本沒寫」與「寫了但寫錯（含寫成 null）」要分得開：前者是正常情況、
 # 不該有任何輸出，後者要留下痕跡。`dict.get(key)` 回 None 時兩者無法區分。
@@ -109,7 +112,7 @@ def _clean_str_list(raw, *, key: str, current: tuple, file_name: str) -> tuple:
       不命中，效果等同偷偷關掉偵測，而那跟「設定根本沒生效」長得一模一樣——
       這是本模組最典型的失效方式。
 
-    這條規則不是這裡發明的：`_load_claude_detection` 的 `process_names` 已經這樣
+    這條規則不是這裡發明的：`_ai_detection` 的 `process_names` 已經這樣
     裁定過（見那裡的註解），這支只是把同一條套到音樂設定剩下的幾個鍵上。
     """
     if raw is _UNSET or raw is None:
@@ -539,7 +542,7 @@ def _load_music_rules() -> dict:
     # 底下四個鍵共用同一條規則：**清理完是空的就不採用**。四個都是白名單／
     # pattern 清單，空的那個 tuple 會讓比對永遠不命中，於是音樂偵測安靜地關掉，
     # 而使用者看到的症狀跟「現在真的沒在播」一模一樣。裁定與理由見
-    # `_clean_str_list` 與 `_load_claude_detection`。
+    # `_clean_str_list` 與 `_ai_detection`。
     name = MUSIC_FILE.name
     defaults["smtc_source_substrings"] = _clean_str_list(
         data.get("smtc_source_substrings", _UNSET), key="smtc_source_substrings",
@@ -882,21 +885,49 @@ def probe_foreground_window_raw() -> str | None:
     return (hit[1] or "").strip() or None
 
 
-def list_running_processes() -> list[str]:
-    """回傳所有 process exe 檔名（lowercase）。給 /probe_status 用，方便
-    使用者比對白名單。"""
+_NODE_TOOLS = {
+    "/@anthropic-ai/claude-code/cli.js": "claude.exe",
+    "/@openai/codex/bin/codex.js": "codex.exe",
+}
+
+
+def _node_tool(proc) -> str | None:
+    import psutil
     try:
-        import psutil  # type: ignore
-    except ImportError:
-        return []
+        argv = proc.cmdline()
+    except (psutil.Error, OSError):
+        return None
+    if not argv or len(argv) < 2:
+        return None
+    script = argv[1].replace("\\", "/").lower()
+    return next((exe for suffix, exe in _NODE_TOOLS.items() if script.endswith(suffix)), None)
+
+
+def list_running_processes(*, for_presence: bool = False) -> list[str]:
+    """診斷取所有行程名。活動偵測排除 Bot 自身與子孫，並辨認 Node CLI 入口。"""
+    import psutil  # type: ignore
+    attrs = ["name", "pid", "ppid"] if for_presence else ["name"]
+    rows = [(proc, proc.info) for proc in psutil.process_iter(attrs=attrs)]
+    excluded = set()
+    if for_presence:
+        children: dict[int, list[int]] = {}
+        for _, info in rows:
+            if info.get("pid") and info.get("ppid"):
+                children.setdefault(info["ppid"], []).append(info["pid"])
+        pending = [os.getpid()]
+        while pending:
+            pid = pending.pop()
+            if pid not in excluded:
+                excluded.add(pid)
+                pending.extend(children.get(pid, ()))
     seen = set()
-    try:
-        for proc in psutil.process_iter(attrs=["name"]):
-            n = (proc.info.get("name") or "").lower()
-            if n:
-                seen.add(n)
-    except Exception:  # pylint: disable=broad-except
-        return sorted(seen)
+    for proc, info in rows:
+        name = (info.get("name") or "").lower()
+        if not name or info.get("pid") in excluded:
+            continue
+        seen.add(name)
+        if for_presence and name in ("node.exe", "node") and (tool := _node_tool(proc)):
+            seen.add(tool)
     return sorted(seen)
 
 
@@ -929,29 +960,33 @@ def probe_foreground_music() -> dict | None:
     return None
 
 
-# ---------- Claude Code 偵測 ------------------------------------------------
+# ---------- AI 工具偵測 ------------------------------------------------
 
-def _load_claude_detection() -> tuple[bool, tuple[str, ...]]:
-    """讀 presence_rpc.json 的 `claude` 區塊：`enabled`（要不要偵測）+
-    `process_names`（要比對哪些 exe，lowercase）。檔案不存在 / 壞掉 / 型別
-    不符 → 預設「啟用、偵測 claude.exe」。Claude 偵測預設開，因為使用者
-    明確要把『正在用 Claude』當狀態；不想要就在 JSON 設
-    `{"claude": {"enabled": false}}`。"""
-    enabled = True
-    names = _DEFAULT_CLAUDE_PROCESSES
+def _load_ai_config() -> dict:
     try:
         raw = RPC_CONFIG_FILE.read_text(encoding=_CONFIG_ENCODING)
     except FileNotFoundError:
-        return enabled, names
+        return {}
     except (OSError, UnicodeDecodeError) as error:
         _warn_once(f"presence_probe: read {RPC_CONFIG_FILE.name} failed: {error!r}")
-        return enabled, names
+        return {}
     try:
         data = json.loads(raw or "{}")
     except json.JSONDecodeError as error:
         _warn_once(f"presence_probe: parse {RPC_CONFIG_FILE.name} failed: {error!r}")
-        return enabled, names
-    block = data.get("claude") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _ai_detection(data: dict, kind: str) -> tuple[bool, tuple[str, ...]]:
+    enabled = True
+    names = (f"{kind}.exe",)
+    block = data.get(kind, _UNSET)
+    if isinstance(block, bool):
+        return block, names
+    if block is not _UNSET and not isinstance(block, dict):
+        _warn_once(f"presence_probe: {RPC_CONFIG_FILE.name} 的 {kind} 應為物件或布林值，"
+                   f"收到 {type(block).__name__}，沿用預設 enabled={enabled}")
     if isinstance(block, dict):
         # 「型別不符 → 退回預設」沿用全專案的慣例（`_bot_config._coerce_bool` 的
         # docstring 講明了：只收真正的 JSON boolean，`"true"` / `1` 一律不算）。
@@ -969,7 +1004,7 @@ def _load_claude_detection() -> tuple[bool, tuple[str, ...]]:
             enabled = raw_enabled
         elif raw_enabled is not _UNSET:
             _warn_once(f"presence_probe: {RPC_CONFIG_FILE.name} 的 "
-                       f"claude.enabled 不是 JSON boolean（收到 "
+                       f"{kind}.enabled 不是 JSON boolean（收到 "
                        f"{type(raw_enabled).__name__}），已忽略、沿用預設 "
                        f"{enabled}；要關掉請寫 false（不加引號）")
         pn = block.get("process_names", _UNSET)
@@ -985,45 +1020,64 @@ def _load_claude_detection() -> tuple[bool, tuple[str, ...]]:
                 # 會讓比對永遠不命中，效果等同偷偷關掉偵測——那跟「設定沒生效」
                 # 長得一模一樣，是這個模組最典型的失效方式。
                 _warn_once(f"presence_probe: {RPC_CONFIG_FILE.name} 的 "
-                           f"claude.process_names 沒有任何可用的字串，已忽略、"
+                           f"{kind}.process_names 沒有任何可用的字串，已忽略、"
                            f"沿用預設 {list(names)}")
         elif pn is not _UNSET:
             _warn_once(f"presence_probe: {RPC_CONFIG_FILE.name} 的 "
-                       f"claude.process_names 不是清單（收到 "
+                       f"{kind}.process_names 不是清單（收到 "
                        f"{type(pn).__name__}），已忽略、沿用預設 {list(names)}")
     return enabled, names
 
 
-def probe_claude_code() -> str | None:
-    """偵測 Claude Code CLI 是否在跑（預設行程名 `claude.exe`）。回固定顯示
-    名稱 'Claude Code' 或 None。給 `bot_activity_from_signals` /
-    `rpc_activity_from_signals` 當**最低優先** fallback（沒遊戲、沒音樂時
-    才顯示），也給 discord_rpc 拿來顯示寫程式狀態。"""
-    enabled, names = _load_claude_detection()
-    if not enabled:
-        return None
+def probe_ai_tools() -> dict[str, str]:
+    """只掃一次行程表，回傳有啟用且正在執行的工具。"""
+    data = _load_ai_config()
+    targets = {}
+    for kind in AI_TOOLS:
+        enabled, names = _ai_detection(data, kind)
+        if enabled:
+            targets[kind] = names
+    if not targets:
+        return {}
     try:
-        import psutil  # type: ignore
-    except ImportError:
-        return None
-    try:
-        for proc in psutil.process_iter(attrs=["name"]):
-            name = (proc.info.get("name") or "").lower()
-            if name in names:
-                return "Claude Code"
+        running = set(list_running_processes(for_presence=True))
     except Exception as error:  # pylint: disable=broad-except
-        print(f"presence_probe: claude scan failed: {error!r}", file=sys.stderr)
-        return None
+        _warn_once(f"presence_probe: process scan failed: {error!r}")
+        return {}
+    if "antigravity.exe" in running:
+        running.add("agy.exe")
+    return {kind: AI_TOOLS[kind] for kind, names in targets.items()
+            if not running.isdisjoint(names)}
+
+
+def ai_activity_from_signals(signals: dict) -> dict | None:
+    for kind in AI_TOOLS:
+        name = _as_text(signals.get(kind))
+        if name:
+            return {"kind": kind, "name": name[:128]}
     return None
 
 
 # ---------- 訊號 + 兩套優先序（bot 鏡像 vs 使用者自己帳號的 RPC）-----------
 #
 # bot 跟 RPC 想要不同的優先序，所以不能共用 probe_local_activity_async：
-#   * bot 鏡像：遊戲 > 核准的串流音樂 > Claude（墊底）
-#   * RPC（你自己帳號）：Claude > 遊戲 > 音樂（嚴格）
-# 為了不重複跑 SMTC PowerShell（最貴的一步），這裡一次把所有訊號抓齊
+#   * bot 鏡像：遊戲 > 核准的串流音樂 > AI 工具（墊底）
+#   * RPC（你自己帳號）：AI 工具 > 遊戲 > 音樂（嚴格）
+# SMTC 只探測一次（`/probe_status` 與兩套優先序看的是同一份），這裡一次把所有訊號抓齊
 # （`probe_signals_async`），再用兩個**純函式**各自組裝結果。
+
+
+def _local_music_then_ai(raw: dict | None) -> tuple[dict | None, dict[str, str]]:
+    """`probe_signals_async` 在 SMTC 之後的同步部分：先過串流白名單，沒有才看前景視窗
+    標題，最後查 AI 工具。回 `(music_strict, tools)`。
+
+    **阻塞呼叫**，經 `asyncio.to_thread`：白名單過濾與前景視窗都可能查視窗（第一次會
+    載入函式庫），AI 工具 那支掃整張行程表。"""
+    music_strict = _filter_smtc_media(raw)
+    if not music_strict:
+        music_strict = probe_foreground_music()
+    return music_strict, probe_ai_tools()
+
 
 async def probe_signals_async() -> dict:
     """一次抓齊所有 presence 訊號（SMTC PowerShell 只跑一次），給 bot / RPC
@@ -1031,25 +1085,27 @@ async def probe_signals_async() -> dict:
       game         : str | None     — 命中的遊戲顯示名
       music_strict : dict | None    — 嚴格判定的音樂（SMTC 白名單 / 前景 pattern）
       music_any    : dict | None    — bot 使用的核准串流音樂（保留相容欄位名）
-      claude       : str | None     — 'Claude Code' or None
-    music_* 的 dict 形如 {"title","artist","source"}。"""
-    game = probe_game_process()
+      codex / claude / agy : str    — 僅包含正在執行的工具
+    music_* 的 dict 形如 {"title","artist","source"}。
+
+    同步的探測一律經 `asyncio.to_thread`（2026-09-26）：穩定時每輪只要約 11 ms，但 bot
+    啟動後的第一輪要載入桌面自動化函式庫（一秒多，主機忙時量過三秒以上），那段時間卡在
+    事件迴圈上就是心跳、其他人的指令與所有背景工作一起停。順序不變：遊戲 → SMTC →
+    （SMTC 沒有才看）前景視窗 → AI 工具。"""
+    game = await asyncio.to_thread(probe_game_process)
     # 連續逾時期間跳過（見 `_SMTC_BACKOFF_BASE_SEC` 那段）；音樂訊號照樣有前景視窗那條備援。
     raw = None if _smtc_backing_off() else await probe_smtc_raw_async()
-    music_strict = _filter_smtc_media(raw)
-    if not music_strict:
-        music_strict = probe_foreground_music()
+    music_strict, tools = await asyncio.to_thread(_local_music_then_ai, raw)
     # bot 也只接受核准的串流音樂。不要再退回 raw SMTC：raw 可能是 VLC、
     # 系統播放器、本機檔案或遊戲建立的 media session，會把非串流內容誤報為
     # Listening。Windows SMTC 沒提供可靠的本機檔案/串流旗標或 URI，所以只能
     # 採來源白名單；music_any 保留原欄位名以避免改動兩個 consumer 的介面。
     music_any = music_strict
-    claude = probe_claude_code()
     return {
         "game": game,
         "music_strict": music_strict,
         "music_any": music_any,
-        "claude": claude,
+        **tools,
     }
 
 
@@ -1071,8 +1127,7 @@ def _media_to_activity(media: dict) -> dict | None:
 
 
 def bot_activity_from_signals(signals: dict) -> dict | None:
-    """Bot 鏡像優先序：遊戲 > 核准的串流音樂 > Claude。
-    Claude 墊底——只有完全沒遊戲、沒核准音樂在播時才顯示。"""
+    """Bot 鏡像優先序為遊戲、核准的串流音樂、AI 工具。"""
     game = _as_text(signals.get("game"))
     if game:
         return {"kind": "playing", "name": game[:128]}
@@ -1080,19 +1135,14 @@ def bot_activity_from_signals(signals: dict) -> dict | None:
         activity = _media_to_activity(signals["music_any"])
         if activity is not None:
             return activity
-    claude = _as_text(signals.get("claude"))
-    if claude:
-        return {"kind": "claude", "name": claude[:128]}
-    return None
+    return ai_activity_from_signals(signals)
 
 
 def rpc_activity_from_signals(signals: dict) -> dict | None:
-    """RPC（使用者自己帳號）優先序：Claude > 遊戲 > 音樂（嚴格）。
-    Claude 最高——只要 Claude Code 在跑，自己帳號就一律優先秀『在用 Claude』，
-    連玩遊戲、聽音樂都蓋過。音樂這裡用嚴格判定（不放寬瀏覽器內容）。"""
-    claude = _as_text(signals.get("claude"))
-    if claude:
-        return {"kind": "claude", "name": claude[:128]}
+    """個人帳號優先序為 AI 工具、遊戲、嚴格判定的音樂。"""
+    activity = ai_activity_from_signals(signals)
+    if activity:
+        return activity
     game = _as_text(signals.get("game"))
     if game:
         return {"kind": "playing", "name": game[:128]}
