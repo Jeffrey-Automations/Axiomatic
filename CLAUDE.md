@@ -761,7 +761,8 @@ truncate-then-write. Enforced by `test/test_atomic_writes.py`.
 `RECENT_IMAGE_MSGS_FILE`, `SCHEDULED_RUN_FILE`, `NETWORK_RESUME_FILE`,
 `DOROSSI_MODEL_CATALOG_FILE`, `DOROSSI_QUEUE_FILE`,
 `BOT_GENERATION_SELECTION_FILE`, `BATCH_GENERATION_SELECTION_FILE`,
-`CONSOLE_OUTBOX_FILE`.
+`CONSOLE_OUTBOX_FILE`, `BOT_GENERATION_CARRYOVER_FILE`,
+`BATCH_GENERATION_CARRYOVER_FILE`, `BOT_GENERATION_PUBLISHED_FILE`.
 Adding a cross-process file
 means adding it here **and** to `test_atomic_writes._CROSS_PROCESS_CONSTANTS`;
 the two are reconciled in both directions, so editing one alone goes red. The extractor keys off the literal heading above and reads the

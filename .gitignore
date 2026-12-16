@@ -241,6 +241,16 @@ webrunner_generation.json
 .generation_selection_batch.json
 .generation_selection_*.json
 .generation_selection_*.json.tmp
+# Carryover records written when a supervisor adopts that selection (bound to this boot and
+# logon session, reused when the supervisor itself is relaunched; the bot's is one per platform),
+# and the generation profile published by the batch-supervising bot. Local runtime artefacts;
+# their temp files are covered by `.generation-*.tmp` above.
+.generation_carryover_bot.json
+.generation_carryover_batch.json
+.generation_carryover_*.json
+.generation_carryover_*.json.tmp
+.bot_generation.json
+.bot_generation.json.tmp
 todo_*_v*.md
 prompt_v*.md
 character1_v*.md

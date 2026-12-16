@@ -53,6 +53,7 @@ from axiomatic._supervisor import (
     apply_generation_selection,
     bot_reply_flags,
     child_exit_is_fatal,
+    end_generation_carryover,
     log_retention_sec,
     other_launcher_pids,
     prune_log_by_age,
@@ -204,6 +205,9 @@ def main(argv: list[str] | None = None) -> int:
         # 把選擇吃掉），之後每一輪重生的 bot、以及 bot 自己 spawn 的批次都繼承同一個環境
         # 變數。沒有 `wake_autostart.py --profile` 留給這個平台的新鮮選擇就用預設
         # （`generation_config.json` 的 `active_profile`）。見 `_supervisor` 那一節。
+        # A supervisor that is itself relaunched in this boot and logon session gets the same
+        # profile back from its carryover record; a clean exit (only Ctrl+C reaches rc=0 here)
+        # removes the record.
         apply_generation_selection(GENERATION_SELECTION_KEY, log, platform=PLATFORM)
 
         try:
@@ -236,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
                                       pump_name="bot-log-pump")
                 except KeyboardInterrupt:
                     say(log, "\nsupervisor: Ctrl+C — stopping")
+                    # A clean exit (rc=0, the scheduler will not relaunch it): the chain ends.
+                    end_generation_carryover(GENERATION_SELECTION_KEY, log, platform=PLATFORM)
                     return 0
                 ran_for = time.monotonic() - start   # 單調時鐘，見上面 `start`
                 # 這一種失敗重試永遠不會成功：bot 自己也有一把單一實例鎖，被擋掉時
@@ -270,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
                     time.sleep(wait_now)
                 except KeyboardInterrupt:
                     say(log, "\nsupervisor: Ctrl+C — stopping")
+                    end_generation_carryover(GENERATION_SELECTION_KEY, log, platform=PLATFORM)
                     return 0
         finally:
             # OS 在行程結束時本來就會放掉，這裡只是明確收尾——順帶讓「lock 必須活到

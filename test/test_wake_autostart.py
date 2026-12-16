@@ -750,3 +750,221 @@ def test_our_own_process_with_an_unreadable_profile_still_blocks_the_default_wak
     seen = _record_wakes(monkeypatch)
     assert wa.main(["--batch-only"]) == 1
     assert not seen
+
+
+# ---- 沿用紀錄：任何一次叫醒都從零開始 -------------------------------------------------
+
+def _carryover(task_name):
+    key, platform = wa.selection_target(task_name)
+    path = sup.generation_carryover_file(key, platform)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _record_carryover(task_name, profile):
+    key, platform = wa.selection_target(task_name)
+    sup.record_generation_carryover(key, profile, platform=platform)
+
+
+def test_carryover_files_are_redirected_out_of_the_repo():
+    for name in _REGISTERED:
+        key, platform = wa.selection_target(name)
+        assert REPO_ROOT not in sup.generation_carryover_file(key, platform).parents
+    assert REPO_ROOT not in sup.BOT_GENERATION_PUBLISHED_FILE.parents
+
+
+def test_a_wake_without_profile_clears_the_carryover_of_what_it_wakes(profile_config,
+                                                                      monkeypatch):
+    """沒有指定 → 照預設：前一串監督者留下的沿用紀錄不得被新叫醒的那一份撿到。"""
+    for name in _REGISTERED:
+        _record_carryover(name, "v4_5")
+    seen = []
+    monkeypatch.setattr(wa, "wake", lambda name: seen.append(_carryover(name)) or 0)
+    assert wa.main(["--bot-only"]) == 0
+    assert seen == [None, None]
+    assert _carryover(BATCH_TASK) is not None, "沒有叫醒的那一支不該被動到"
+
+
+def test_a_wake_with_profile_replaces_the_old_carryover(profile_config, monkeypatch):
+    """新的選擇由監督者讀選擇檔時重寫沿用紀錄；舊的那一份在叫醒之前就要清掉。"""
+    _record_carryover(BATCH_TASK, "v5")
+    monkeypatch.setattr(wa, "_schtasks", _Scheduler())
+    seen = []
+    monkeypatch.setattr(wa, "wake",
+                        lambda name: seen.append((_carryover(name), _selection(name))) or 0)
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 0
+    (carried, selected), = seen
+    assert carried is None and selected["profile"] == "v4_5"
+
+
+# ---- bot 在跑時只叫醒批次並指定版本 -------------------------------------------------
+
+_BOT_PID, _BOT_STUB, _SUPERVISOR = 4100, 4099, 4098
+
+
+def _published(profile="v4_5", override="v4_5", identity="ID-v4_5", pid=_BOT_PID):
+    return {"pid": pid, "create_time": 1.0, "profile": profile, "identity": identity,
+            "override": override, "platform": "discord", "written": 1.0}
+
+
+def _running_bot(monkeypatch, *, published=None, problem="", identity="ID-v4_5",
+                 pids=(_BOT_PID, _BOT_STUB, _SUPERVISOR), complete=True,
+                 lineage=(_BOT_PID, _BOT_STUB, _SUPERVISOR)):
+    """一個在跑的 bot：掃描看到 `pids`，發布的內容是 `published`，祖先鏈是 `lineage`。"""
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kw: (list(pids), complete))
+    monkeypatch.setattr(wa, "read_bot_generation",
+                        lambda: (published, problem) if published is not None
+                        else (None, problem or "bot 沒有發布它的生成設定"))
+    monkeypatch.setattr(wa, "_batch_identity", lambda name, _config: identity)
+    monkeypatch.setattr(wa, "_bot_process_lineage", lambda pid: set(lineage))
+    monkeypatch.setattr(wa, "_schtasks", _Scheduler())
+    return _record_wakes(monkeypatch)
+
+
+def test_batch_only_is_allowed_when_the_running_bot_uses_the_same_profile(
+        profile_config, monkeypatch, capsys):
+    seen = _running_bot(monkeypatch, published=_published())
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 0
+    assert seen[BATCH_TASK]["profile"] == "v4_5"
+    assert "也使用生成 profile v4_5" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("published, identity, reason", [
+    (_published(profile="v5", override="v5"), "ID-v4_5", "不是 v4_5"),
+    # 預設剛好是 v4_5 時起來、沒有覆寫的 bot：它的監督者重生下一個 bot 時會跟著預設換套。
+    (_published(override=None), "ID-v4_5", "不是 v4_5"),
+    # 同名但內容不同（bot 起來之後設定或模型清單改過）：bot 會拒絕接管這個批次。
+    (_published(), "ID-changed", "不同"),
+])
+def test_batch_only_is_refused_when_the_running_bot_uses_something_else(
+        profile_config, monkeypatch, capsys, published, identity, reason):
+    seen = _running_bot(monkeypatch, published=published, identity=identity)
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 1
+    assert not seen
+    assert reason in capsys.readouterr().err
+    assert _selection(BATCH_TASK) is None
+
+
+@pytest.mark.parametrize("problem", [
+    "bot 沒有發布它的生成設定",
+    "bot 發布的生成設定讀不出來（PermissionError）",
+    "發布生成設定的 bot 已經不在（那個 pid 現在是別的行程）",
+])
+def test_batch_only_is_refused_when_the_publication_cannot_be_confirmed(
+        profile_config, monkeypatch, capsys, problem):
+    seen = _running_bot(monkeypatch, published=None, problem=problem)
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 1
+    assert not seen
+    assert problem in capsys.readouterr().err
+
+
+def test_batch_only_is_refused_when_another_project_process_runs(profile_config,
+                                                                 monkeypatch, capsys):
+    """發布對得上，但還有一支說不清楚的本專案行程（另一個平台的 bot、一個批次）：照擋。
+    另一個平台的 bot 可能用另一套，而且監督批次的那一個重啟時它可能接手。"""
+    seen = _running_bot(monkeypatch, published=_published(),
+                        pids=(_BOT_PID, _BOT_STUB, _SUPERVISOR, 7777))
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 1
+    assert not seen
+    assert "7777" in capsys.readouterr().err
+
+
+def test_batch_only_is_refused_when_the_scan_is_incomplete(profile_config, monkeypatch):
+    seen = _running_bot(monkeypatch, published=_published(), complete=False)
+    monkeypatch.setattr(wa, "read_bot_generation",
+                        lambda: pytest.fail("掃描不完整就不必看發布"))
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 1
+    assert not seen
+
+
+@pytest.mark.parametrize("argv", [["--profile", "v4_5"], ["--bot-only", "--profile", "v4_5"]])
+def test_the_bot_is_never_excused_unless_only_the_batch_is_woken(profile_config, monkeypatch,
+                                                                 argv):
+    """要叫醒 bot 本身時，在跑的 bot 一律擋（會變成兩個 bot）。"""
+    seen = _running_bot(monkeypatch, published=_published())
+    monkeypatch.setattr(wa, "read_bot_generation", lambda: pytest.fail("不該問發布"))
+    assert wa.main(argv) == 1
+    assert not seen
+
+
+def test_batch_only_with_a_dead_or_reused_bot_pid_is_refused_end_to_end(
+        profile_config, monkeypatch, capsys):
+    """不替換 `read_bot_generation`：真的發布檔，pid 指向已經結束的行程。"""
+    path = sup.BOT_GENERATION_PUBLISHED_FILE
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    path.write_text(json.dumps(_published(pid=dead.pid)), encoding="utf-8")
+    monkeypatch.setattr(wa, "_profile_processes", lambda **_kw: ([_BOT_PID], True))
+    monkeypatch.setattr(wa, "_batch_identity", lambda name, _config: "ID-v4_5")
+    monkeypatch.setattr(wa, "_schtasks", _Scheduler())
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 1
+    assert not seen
+    # 活著、但出生時間不是發布時記下的那一個（PID 被重用）
+    path.write_text(json.dumps(_published(pid=os.getpid())), encoding="utf-8")
+    assert wa.main(["--batch-only", "--profile", "v4_5"]) == 1
+    assert not seen
+    err = capsys.readouterr().err
+    assert "已經不在" in err and "別的行程" in err
+
+
+def test_the_batch_identity_matches_what_the_bot_computes(profile_config):
+    """叫醒端算的識別值要與 bot 啟動時算的（`GENERATION_PROFILE.identity(GENERATION_MODELS)`，
+    `GENERATION_MODELS` 取自 `batch_config.json` 的 `model_candidates`）同一套算法；不同的話
+    每一次都會被判成「內容不同」而拒絕。散布版不帶 `generation_config.json`，所以用暫存那份。"""
+    from axiomatic._batch_config import load_batch_config
+    from axiomatic._generation_config import load_generation_profile
+    path, data = profile_config
+    bot_side = load_generation_profile(path, profile="v4_5")
+    expected = bot_side.identity(
+        bot_side.resolve_models(load_batch_config()["model_candidates"]))
+    assert wa._batch_identity("v4_5", data) == expected
+    assert wa._batch_identity("v5", data) != expected
+
+
+class _Proc:
+    """`psutil.Process` 的替身：一條父子鏈。"""
+
+    def __init__(self, pid, script, born, parent=None, name="python.exe"):
+        self.pid, self.script, self.born, self._parent, self._name = (
+            pid, script, born, parent, name)
+
+    def parent(self):
+        return self._parent
+
+    def cmdline(self):
+        return ["python.exe", "-u", self.script]
+
+    def name(self):
+        return self._name
+
+    def create_time(self):
+        return self.born
+
+
+_PLATFORMS_PID = 4090
+
+
+def _chain(monkeypatch, *, supervisor_born=10.0):
+    import psutil
+    service = _Proc(900, "svchost", 1.0, name="svchost.exe")
+    platforms = _Proc(_PLATFORMS_PID, "C:/repo/start_platforms.py", 5.0, service)
+    sup_stub = _Proc(4097, "start_discord_bot.py", supervisor_born - 0.5, platforms)
+    supervisor = _Proc(_SUPERVISOR, "start_discord_bot.py", supervisor_born, sup_stub)
+    stub = _Proc(_BOT_STUB, "C:/repo/axiomatic/discord_bot.py", 20.0, supervisor)
+    bot = _Proc(_BOT_PID, "C:/repo/axiomatic/discord_bot.py", 20.1, stub)
+    table = {proc.pid: proc for proc in (service, platforms, sup_stub, supervisor, stub, bot)}
+    monkeypatch.setattr(psutil, "Process", lambda pid: table[pid])
+
+
+def test_the_bot_lineage_walks_up_through_the_redirectors_to_the_platform_launcher(
+        monkeypatch):
+    """bot → 轉接殼 → 平台的監督者 → 轉接殼 → `start_platforms.py`，到不是本專案的行程為止。"""
+    _chain(monkeypatch)
+    assert wa._bot_process_lineage(_BOT_PID) == {_BOT_PID, _BOT_STUB, _SUPERVISOR, 4097,
+                                                 _PLATFORMS_PID}
+
+
+def test_the_bot_lineage_stops_at_a_parent_born_after_its_child(monkeypatch):
+    """Windows 的 ppid 在父行程結束後不清，那個號碼可能已經是別的行程：不收。"""
+    _chain(monkeypatch, supervisor_born=30.0)
+    assert wa._bot_process_lineage(_BOT_PID) == {_BOT_PID, _BOT_STUB}

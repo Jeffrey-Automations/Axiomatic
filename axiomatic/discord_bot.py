@@ -88,7 +88,8 @@ from _batch_config import (
 )
 from _bot_config import BOT_CONFIG_FILE, load_bot_config
 from _generation_config import (
-    GENERATION_PROFILE, MODELS_ENV, require_current_profile, generation_process_matches,
+    GENERATION_PROFILE, MODELS_ENV, STARTUP_PROFILE_OVERRIDE, require_current_profile,
+    generation_process_matches,
 )
 from _webrunner_location import (WEBRUNNER_SOURCE_ENV, WEBRUNNER_SOURCE_CONFIG,
     WEBRUNNER_SOURCE_INSTALLED, WEBRUNNER_SOURCE_SIBLING, resolve_webrunner_path)
@@ -176,8 +177,11 @@ from _supervisor import (
     RC_SERVED_ONESHOT,
     acquire_single_instance_lock,
     add_bot_reply_arguments,
+    discard_generation_carryover,
+    publish_bot_generation,
     restart_backoff,
     webrunner_exit_needs_human,
+    withdraw_bot_generation,
     webrunner_exit_made_no_progress,
 )
 # 電源要求（參考計數，批次監督期間持有，見 `bot_power_hold`）與「主機連得上網路
@@ -17064,6 +17068,8 @@ async def cmd_stop(message: discord.Message) -> None:
     if _launcher_pids:
         _stopped_launchers = await asyncio.to_thread(
             terminate_launcher_pids, _launcher_pids)
+    # An explicit stop ends the batch supervisor's chain, whether or not the scan just found it.
+    await asyncio.to_thread(_forget_batch_carryover)
 
     # 3. 殺光所有 instance（tracked + adopted + orphans）。
     #    先短 timeout 試取 Chrome 槽，避免 nuclear sweep 誤殺正在跑的驗證瀏覽器；
@@ -17317,6 +17323,10 @@ async def _launcher_start(message: discord.Message) -> None:
 
 
 async def _launcher_stop(message: discord.Message) -> None:
+    # An explicit stop: clear the batch supervisor's carryover record first — also when no
+    # supervisor is found (it may have just crashed and not been relaunched yet), or the relaunched
+    # one would bring back the profile chosen at wake time.
+    await asyncio.to_thread(_forget_batch_carryover)
     pids, scan_ok = await _launcher_scan()
     if not pids:
         tail = "" if scan_ok else "（不過行程清單沒掃完整，請再確認一次。）"
@@ -29847,6 +29857,39 @@ async def _run_transport_only() -> bool:
 RC_LOCK_UNAVAILABLE = 1
 
 
+def _publish_generation_profile() -> bool:
+    """Write which generation profile this bot runs to disk; on failure only stderr, False.
+
+    Only the process holding the batch supervision lock calls this — it is the one that starts,
+    adopts and stops the batch, so it is the one whose profile a batch-only wake must match.
+    The reader is `wake_autostart.py --profile NAME --batch-only`, which lets the wake through
+    only when the running bot is confirmed to be on NAME. A failed publication does not affect
+    the bot itself; that wake is simply refused as before. Nothing is sent to any chat platform.
+    """
+    try:
+        publish_bot_generation(GENERATION_PROFILE.name, GENERATION_IDENTITY,
+                               override=STARTUP_PROFILE_OVERRIDE, platform=ACTIVE_PLATFORM)
+    except OSError as error:
+        print(f"bot: 生成設定發布失敗（{error!r}）；只叫醒批次並指定版本的叫醒會被拒絕。",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def _forget_batch_carryover() -> None:
+    """Called after `/stop` or `/launcher stop` stopped the batch supervisor (runs in a worker
+    thread, never raises).
+
+    A terminated supervisor cannot clear its own carryover record; left in place, the next batch
+    supervisor started without a profile in the same logon session would bring back the profile
+    chosen at wake time.
+    """
+    try:
+        discard_generation_carryover("batch")
+    except OSError as error:
+        print(f"stop: 批次的生成設定沿用紀錄刪不掉（{error!r}）", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     global _PRESENCE_ONLY, _CHAT_ENABLED, _MENTION_REPLIES_ENABLED
     parser = argparse.ArgumentParser(description="啟動 bot。")
@@ -29892,13 +29935,21 @@ def main(argv: list[str] | None = None) -> int:
             lock.release()
             return RC_LOCK_UNAVAILABLE
 
+    published = False
     try:
         # 出圖批次的監督權。**這一把在單一實例閘之後、其他事情之前取**：拿不到
         # 只代表另一個平台的行程正在監督批次，本行程照常提供其餘功能，只是對批次
         # 控制指令讓位。取不到**不是**啟動失敗——那會讓「第二個平台」變成「第二個
         # 平台不能用」。
-        if not _PRESENCE_ONLY:
-            _claim_batch_supervision()
+        if not _PRESENCE_ONLY and _claim_batch_supervision():
+            # Publish the profile only when this process really holds the batch: neither lock
+            # degraded (a degraded lock cannot tell whether another instance exists, and its
+            # publication could overwrite the real holder's).
+            batch_lock = _batch_supervisor_lock
+            published = (not getattr(lock, "degraded", False)
+                         and batch_lock is not None
+                         and not getattr(batch_lock, "degraded", False)
+                         and _publish_generation_profile())
         # import 全部跑完之後才取樣——晚算等於拿磁碟跟磁碟自己比。放在單一實例閘
         # 之後，第二個實例不會多印一行。
         _log_code_fingerprint()
@@ -29936,6 +29987,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"main: shutdown cleanup failed: {error!r}",
                           file=sys.stderr)
     finally:
+        # A clean exit withdraws the publication (only the one this process wrote); a file
+        # left behind by a crash is rejected by the reader by pid and creation time.
+        if published:
+            withdraw_bot_generation()
         # OS 在行程結束時本來就會放掉，這裡只是明確收尾——順帶讓「lock 必須活到
         # 這裡」在程式碼上看得出來，不會被當成沒用的變數清掉。
         lock.release()

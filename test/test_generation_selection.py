@@ -581,3 +581,477 @@ def test_a_launcher_refused_by_the_lock_leaves_the_selection_alone(name, own, _o
     assert seen == []
     assert files[own].exists()
     capsys.readouterr()
+
+
+# ---- 監督者本身重啟時沿用這一次叫醒的選擇 ---------------------------------------------
+# 一次性選擇檔第一次啟動就讀掉了；監督者採用它的那一刻另外寫一份沿用紀錄，綁著這次開機
+# （開機時間＋開機序號）與這個登入工作階段。批次一份、bot 一個平台一份。這裡的指紋一律
+# 是替身，不看真的主機。
+
+_HERE = {"boot_time": 1_000_000.0, "boot_id": 105, "logon": 1815232}
+
+
+@pytest.fixture
+def carry(files, tmp_path, monkeypatch):
+    """選擇檔（`files`）之外，再把沿用紀錄與 bot 的發布導到暫存目錄，指紋固定成 `_HERE`。"""
+    bot = tmp_path / ".generation_carryover_bot.json"
+    batch = tmp_path / ".generation_carryover_batch.json"
+    marker = dict(_HERE)
+    # bot 以頂層名字 `_supervisor` 匯入同一個檔案（可能是另一個模組物件），兩個都要換。
+    import _supervisor as flat
+    for module in {id(sup): sup, id(flat): flat}.values():
+        monkeypatch.setattr(module, "BOT_GENERATION_CARRYOVER_FILE", bot)
+        monkeypatch.setattr(module, "BATCH_GENERATION_CARRYOVER_FILE", batch)
+        monkeypatch.setattr(module, "BOT_GENERATION_PUBLISHED_FILE",
+                            tmp_path / ".bot_generation.json")
+        monkeypatch.setattr(module, "session_marker", lambda: dict(marker))
+    return {"discord": tmp_path / ".generation_carryover_bot.discord.json",
+            "telegram": tmp_path / ".generation_carryover_bot.telegram.json",
+            "batch": batch, "marker": marker}
+
+
+def _carry_args(target):
+    """`files`／`carry` 的鍵 → `(key, platform)`。"""
+    return ("batch", None) if target == "batch" else ("bot", target)
+
+
+def test_the_carryover_files_are_separate_per_supervisor_and_platform(carry):
+    paths = {sup.generation_carryover_file("batch"),
+             sup.generation_carryover_file("bot", "discord"),
+             sup.generation_carryover_file("bot", "telegram")}
+    assert paths == {carry["batch"], carry["discord"], carry["telegram"]}
+    assert paths.isdisjoint({sup.generation_selection_file("batch"),
+                             sup.generation_selection_file("bot", "discord")})
+    for key, platform in [("dashboard", None), ("bot", None), ("bot", "../escape")]:
+        with pytest.raises(KeyError):
+            sup.generation_carryover_file(key, platform)
+
+
+def test_a_carryover_from_this_session_is_reused_and_kept(carry):
+    sup.record_generation_carryover("batch", "v4_5")
+    recorded = json.loads(carry["batch"].read_text(encoding="utf-8"))
+    assert recorded["boot_id"] == 105 and recorded["task"] == "batch"
+    for _restart in range(2):
+        profile, note = sup.take_generation_carryover("batch")
+        assert profile == "v4_5" and "沿用" in note
+        assert carry["batch"].exists(), "下一次重新啟動還要用，不能讀過就刪"
+
+
+def test_a_bot_carryover_is_per_platform(carry):
+    """一個平台一支 bot 監督者：telegram 那支不會撿到 discord 那一份。"""
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    assert json.loads(carry["discord"].read_text(encoding="utf-8"))["task"] == "bot:discord"
+    assert sup.take_generation_carryover("bot", platform="telegram") == (None, None)
+    assert sup.take_generation_carryover("bot", platform="discord")[0] == "v4_5"
+
+
+@pytest.mark.parametrize("now, reason", [
+    ({**_HERE, "boot_time": _HERE["boot_time"] + 3600, "boot_id": 106}, "上一次開機"),
+    ({**_HERE, "boot_id": 106}, "上一次開機"),                  # 序號變了，開機時間碰巧接近
+    ({**_HERE, "boot_time": _HERE["boot_time"] + 301}, "上一次開機"),   # 序號沒變，時間差太多
+    ({**_HERE, "boot_time": _HERE["boot_time"] + 20, "boot_id": None}, "上一次開機"),
+    ({**_HERE, "logon": 999}, "上一個登入工作階段"),             # 登出再登入
+    ({**_HERE, "logon": None}, "無法確認"),                      # 讀不到登入工作階段
+    ({**_HERE, "boot_time": None}, "讀不到"),                    # 讀不到開機時間
+])
+def test_a_carryover_from_another_boot_or_logon_is_ignored_and_removed(carry, now, reason):
+    """重新開機、登出再登入、判不出來：都回預設，而且刪掉——否則下一次登入觸發的監督者會把
+    那一次叫醒的版本帶回來。"""
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    carry["marker"].clear()
+    carry["marker"].update(now)
+    profile, note = sup.take_generation_carryover("bot", platform="discord")
+    assert profile is None
+    assert reason in note
+    assert not carry["discord"].exists()
+
+
+@pytest.mark.parametrize("now", [
+    {**_HERE, "boot_time": _HERE["boot_time"] + 299},           # 序號對得上：容得下開機後的大幅校時
+    {**_HERE, "boot_time": _HERE["boot_time"] + 9, "boot_id": None},   # 只有開機時間：一般抖動
+])
+def test_the_same_boot_is_recognised_within_tolerance(carry, now):
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    carry["marker"].clear()
+    carry["marker"].update(now)
+    assert sup.take_generation_carryover("bot", platform="discord")[0] == "v4_5"
+
+
+@pytest.mark.parametrize("content", [
+    "not json",
+    json.dumps(["v4_5"]),
+    json.dumps({**_HERE, "task": "batch", "profile": "v4_5"}),        # 寫給另一支的
+    json.dumps({**_HERE, "task": "bot:telegram", "profile": "v4_5"}),  # 寫給另一個平台的
+    json.dumps({**_HERE, "task": "bot:discord", "profile": "  "}),
+    json.dumps({**_HERE, "task": "bot:discord", "profile": 5}),
+    json.dumps({**_HERE, "task": "bot:discord", "profile": "v4_5", "boot_time": True}),
+    json.dumps({**_HERE, "task": "bot:discord", "profile": "v4_5", "boot_time": "1000000"}),
+    json.dumps({"task": "bot:discord", "profile": "v4_5"}),
+])
+def test_a_malformed_carryover_falls_back_to_the_default_and_is_removed(carry, content):
+    carry["discord"].write_text(content, encoding="utf-8")
+    assert sup.take_generation_carryover("bot", platform="discord")[0] is None
+    assert not carry["discord"].exists()
+
+
+def test_no_carryover_means_default_and_touches_nothing(carry):
+    assert sup.take_generation_carryover("bot", platform="discord") == (None, None)
+    assert not carry["discord"].exists()
+
+
+def test_the_real_session_marker_is_stable_and_shared_with_a_child(tmp_path):
+    """真的指紋：同一個行程讀兩次一樣，子行程（同一個登入工作階段）讀到的也一樣——排程器
+    拉起來的監督者與叫醒的人是同一個帳號、同一個工作階段，靠的就是這一點。"""
+    first, second = sup.session_marker(), sup.session_marker()
+    if os.name == "nt":
+        assert isinstance(first["logon"], int) and first["logon"] > 0
+        assert isinstance(first["boot_id"], int)
+    assert first["boot_time"] is not None
+    assert sup._same_session(first, second) == (True, "")
+    script = (f"import sys, json; sys.path.insert(0, {str(REPO_ROOT / 'axiomatic')!r}); "
+              "import _supervisor; print(json.dumps(_supervisor.session_marker()))")
+    import subprocess
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=60, cwd=str(tmp_path),
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=True)
+    child = json.loads(done.stdout)
+    assert child["logon"] == first["logon"] and child["boot_id"] == first["boot_id"]
+    assert sup._same_session(child, first)[0]
+
+
+def test_apply_records_a_fresh_selection_for_a_later_restart(carry, capsys):
+    sup.write_generation_selection("batch", "v4_5")
+    assert sup.apply_generation_selection("batch", _Log()) == "v4_5"
+    recorded = json.loads(carry["batch"].read_text(encoding="utf-8"))
+    assert recorded["profile"] == "v4_5" and recorded["task"] == "batch"
+    assert recorded["logon"] == _HERE["logon"]
+    capsys.readouterr()
+
+
+def test_apply_without_a_selection_reuses_the_carryover(carry, capsys):
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    log = _Log()
+    assert sup.apply_generation_selection("bot", log, platform="discord") == "v4_5"
+    assert os.environ[ENV] == "v4_5"
+    assert any("沿用" in line for line in log.lines), "記錄檔要看得出這次是沿用來的"
+    capsys.readouterr()
+
+
+def test_a_newer_but_unusable_selection_beats_the_carryover(carry, capsys):
+    """選擇檔在＝有一次比沿用紀錄更新的叫醒；它不能用時回預設，不是回到更舊的那一次。"""
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    sup.write_generation_selection("bot", "v5", platform="discord", now=1.0)   # 早就過期
+    assert sup.apply_generation_selection("bot", _Log(), platform="discord") is None
+    assert not carry["discord"].exists()
+    capsys.readouterr()
+
+
+def test_an_explicit_profile_neither_reuses_nor_records_a_carryover(carry, capsys):
+    """`start_webrunner.py --profile`（bot 的 `/launcher start`、`run_batch.py`）不是排程器那一串。"""
+    sup.record_generation_carryover("batch", "v4_5")
+    assert sup.apply_generation_selection("batch", _Log(), explicit="v5") == "v5"
+    assert not carry["batch"].exists()
+    capsys.readouterr()
+
+
+def test_a_carryover_that_cannot_be_written_does_not_stop_the_launch(carry, monkeypatch,
+                                                                     capsys):
+    def denied(*_a, **_k):
+        raise PermissionError("denied")
+    monkeypatch.setattr(sup, "record_generation_carryover", denied)
+    sup.write_generation_selection("bot", "v4_5", platform="discord")
+    log = _Log()
+    assert sup.apply_generation_selection("bot", log, platform="discord") == "v4_5"
+    assert any("寫不進去" in line for line in log.lines)
+    capsys.readouterr()
+
+
+def test_end_generation_carryover_removes_it_and_never_raises(carry, monkeypatch, capsys):
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    log = _Log()
+    sup.end_generation_carryover("bot", log, platform="discord")
+    assert not carry["discord"].exists()
+    assert any("正常結束" in line for line in log.lines)
+    sup.end_generation_carryover("bot", log, platform="discord")     # 沒有東西可清：安靜
+
+    def denied(_key, **_kwargs):
+        raise PermissionError("denied")
+    monkeypatch.setattr(sup, "discard_generation_carryover", denied)
+    sup.end_generation_carryover("bot", log, platform="discord")
+    assert any("刪不掉" in line for line in log.lines)
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("name, own, _others", _LAUNCHERS)
+def test_a_crashed_supervisor_restarted_in_the_same_session_keeps_the_choice(
+        name, own, _others, carry, tmp_path, monkeypatch, capsys):
+    """叫醒時指定 v4_5 → 監督者**本身**崩潰（例外穿出 `main()`）→ 排程器重新拉起來的那一份
+    沒有選擇檔，仍然是 v4_5。"""
+    _write(own, "v4_5")
+    first, seen = _launcher(name, tmp_path, monkeypatch, rounds=1)
+    with pytest.raises(_Stop):
+        first.main()
+    assert seen == ["v4_5"]
+    assert not sup.generation_selection_file(*_carry_args(own)).exists()
+    monkeypatch.delenv(ENV)                    # 新的行程：環境裡沒有上一個監督者設的值
+    second, seen = _launcher(name, tmp_path, monkeypatch, rounds=2)
+    with pytest.raises(_Stop):
+        second.main()
+    assert seen == ["v4_5", "v4_5"]
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("name, own, _others", _LAUNCHERS)
+def test_a_restart_after_a_reboot_uses_the_default(name, own, _others, carry, tmp_path,
+                                                   monkeypatch, capsys):
+    _write(own, "v4_5")
+    first, _ = _launcher(name, tmp_path, monkeypatch, rounds=1)
+    with pytest.raises(_Stop):
+        first.main()
+    carry["marker"].update(boot_time=_HERE["boot_time"] + 7200, boot_id=106)
+    monkeypatch.delenv(ENV)
+    second, seen = _launcher(name, tmp_path, monkeypatch, rounds=1)
+    with pytest.raises(_Stop):
+        second.main()
+    assert seen == [None]
+    assert not carry[own].exists(), "上一次開機的紀錄要刪掉"
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("name, own, _others", _LAUNCHERS)
+def test_a_clean_stop_ends_the_carryover(name, own, _others, carry, tmp_path, monkeypatch,
+                                         capsys):
+    """rc=0 正常結束（bot 那支只有 Ctrl+C；批次那支是佇列跑完或 Ctrl+C）：排程器不會重新拉起
+    來，之後在同一次登入裡沒有指定的啟動要回到預設，不得把那一次的選擇復活。"""
+    _write(own, "v4_5")
+    first, _ = _launcher(name, tmp_path, monkeypatch, rounds=1)
+
+    def clean_exit(_cmd, _log, **_kwargs):
+        if own != "batch":
+            raise KeyboardInterrupt
+        return 0
+    monkeypatch.setattr(first, "stream_child", clean_exit)
+    assert first.main() == 0
+    assert not carry[own].exists()
+    monkeypatch.delenv(ENV)
+    second, seen = _launcher(name, tmp_path, monkeypatch, rounds=1)
+    with pytest.raises(_Stop):
+        second.main()
+    assert seen == [None]
+    capsys.readouterr()
+
+
+def test_a_batch_supervisor_that_stands_aside_keeps_the_carryover(carry, tmp_path,
+                                                                  monkeypatch, capsys):
+    """非 0 結束（讓位、放棄）會被排程器重試——那仍是同一次叫醒，紀錄留著。"""
+    sup.record_generation_carryover("batch", "v4_5")
+    module, seen = _launcher("start_webrunner.py", tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "_live_webrunner_pid", lambda: (4321, True))
+    assert module.main() == 1
+    assert seen == []
+    assert carry["batch"].exists()
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("name, own, _others", _LAUNCHERS)
+def test_a_launcher_refused_by_the_lock_leaves_the_carryover_alone(name, own, _others, carry,
+                                                                   tmp_path, monkeypatch,
+                                                                   capsys):
+    """被鎖擋掉的那一份不是那一串的主人——真正的主人還在跑，它的紀錄不能被刪。"""
+    key, platform = _carry_args(own)
+    sup.record_generation_carryover(key, "v4_5", platform=platform)
+    module, _ = _launcher(name, tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "acquire_single_instance_lock", lambda _path: None)
+    monkeypatch.setattr(module, "other_launcher_pids", lambda *_a, **_k: [])
+    if hasattr(module, "_other_launcher_pids"):
+        monkeypatch.setattr(module, "_other_launcher_pids", lambda: [])
+    assert module.main() == 1
+    assert carry[own].exists()
+    capsys.readouterr()
+
+
+# ---- 監督批次的 bot 發布自己的生成設定 -----------------------------------------------
+
+def test_a_publication_by_a_live_process_is_confirmed(carry):
+    sup.publish_bot_generation("v4_5", "ID", override="v4_5", platform="discord")
+    data, problem = sup.read_bot_generation()
+    assert problem == ""
+    assert (data["pid"], data["profile"], data["identity"], data["override"],
+            data["platform"]) == (os.getpid(), "v4_5", "ID", "v4_5", "discord")
+
+
+def test_a_missing_publication_is_not_a_confirmation(carry):
+    assert sup.read_bot_generation() == (None, "bot 沒有發布它的生成設定")
+
+
+def _dead_pid():
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
+def test_a_publication_by_a_dead_bot_is_not_a_confirmation(carry):
+    """崩潰留下的殘檔：記錄的 pid 已經不在。"""
+    sup.publish_bot_generation("v4_5", "ID", override="v4_5")
+    path = sup.BOT_GENERATION_PUBLISHED_FILE
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["pid"] = _dead_pid()
+    path.write_text(json.dumps(data), encoding="utf-8")
+    published, problem = sup.read_bot_generation()
+    assert published is None and "不在" in problem
+
+
+def test_a_publication_whose_pid_was_reused_is_not_a_confirmation(carry):
+    """PID 被重用：那個 pid 活著，但出生時間不是發布時記下的那一個。"""
+    sup.publish_bot_generation("v4_5", "ID", override="v4_5")
+    path = sup.BOT_GENERATION_PUBLISHED_FILE
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["create_time"] -= 3600
+    path.write_text(json.dumps(data), encoding="utf-8")
+    published, problem = sup.read_bot_generation()
+    assert published is None and "別的行程" in problem
+
+
+@pytest.mark.parametrize("content", [
+    "not json",
+    json.dumps(["v4_5"]),
+    json.dumps({"pid": True, "create_time": 1.0, "profile": "v4_5", "identity": "ID"}),
+    json.dumps({"pid": 123, "create_time": None, "profile": "v4_5", "identity": "ID"}),
+    json.dumps({"pid": 123, "create_time": 1.0, "profile": " ", "identity": "ID"}),
+    json.dumps({"pid": 123, "create_time": 1.0, "profile": "v4_5"}),
+    json.dumps({"pid": 123, "create_time": 1.0, "profile": "v4_5", "identity": "ID",
+                "override": 5}),
+])
+def test_a_malformed_publication_is_not_a_confirmation(carry, content):
+    sup.BOT_GENERATION_PUBLISHED_FILE.write_text(content, encoding="utf-8")
+    published, problem = sup.read_bot_generation()
+    assert published is None and "格式不對" in problem
+
+
+def test_an_unreadable_publication_is_not_a_confirmation(carry):
+    sup.BOT_GENERATION_PUBLISHED_FILE.mkdir()
+    published, problem = sup.read_bot_generation()
+    assert published is None and "讀不出來" in problem
+
+
+def test_withdraw_removes_only_its_own_publication(carry):
+    sup.publish_bot_generation("v4_5", "ID", override=None)
+    path = sup.BOT_GENERATION_PUBLISHED_FILE
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["pid"] = os.getpid() + 1                       # 另一個 bot 後來發布的
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert sup.withdraw_bot_generation() is False
+    assert path.exists()
+    sup.publish_bot_generation("v4_5", "ID", override=None)
+    assert sup.withdraw_bot_generation() is True
+    assert not path.exists()
+    assert sup.withdraw_bot_generation() is False
+
+
+class _Gui:
+    """`discord_bot._gui` 的替身：`main()` 收尾會放開按住的輸入，不能碰真的桌面。"""
+
+    @staticmethod
+    def shell_stop_all():
+        return 0
+
+    @staticmethod
+    def job_stop_all():
+        return 0
+
+    @staticmethod
+    def release_all_inputs():
+        return None
+
+
+def _bot_main(monkeypatch, *, lock, batch_lock):
+    """在替身上架好 `discord_bot.main()`：不連任何平台、不碰桌面、狀態目錄不建在 repo。
+    `lock` 是 bot 本體的單一實例鎖，`batch_lock` 是批次監督權那一把（None ＝ 別的平台握著）。"""
+    import discord_bot as bot
+    for name in ("_PRESENCE_ONLY", "_CHAT_ENABLED", "_MENTION_REPLIES_ENABLED"):
+        monkeypatch.setattr(bot, name, getattr(bot, name))
+    monkeypatch.setattr(bot, "_batch_supervisor_lock", None)
+    monkeypatch.setattr(bot, "_batch_supervision_attempted", False)
+    monkeypatch.setattr(bot._platform_runtime, "ensure_state_dir", lambda *_a, **_k: None)
+    monkeypatch.setattr(bot, "acquire_single_instance_lock",
+                        lambda path: batch_lock if path == bot.BATCH_SUPERVISOR_LOCK_FILE
+                        else lock)
+    monkeypatch.setattr(bot, "read_token", lambda _path: "token")
+    monkeypatch.setattr(bot, "check_setup", lambda: None)
+    monkeypatch.setattr(bot, "_gui", _Gui())
+    for name in ("_log_code_fingerprint", "_install_reconnect_log_filter"):
+        monkeypatch.setattr(bot, name, lambda: None)
+    during = []
+
+    class _Client:
+        def run(self, _token):
+            during.append(sup.read_bot_generation())
+
+    async def transport_only():
+        during.append(sup.read_bot_generation())
+        return True
+    monkeypatch.setattr(bot, "client", _Client())
+    monkeypatch.setattr(bot, "_run_transport_only", transport_only)
+    return bot, during
+
+
+def test_the_batch_supervising_bot_publishes_while_running_and_withdraws_on_exit(
+        carry, monkeypatch):
+    """`discord_bot.main()`：拿到批次監督權之後發布自己的生成設定，結束時收回。"""
+    bot, during = _bot_main(monkeypatch, lock=_Lock(), batch_lock=_Lock())
+    assert bot.main([]) == 0
+    (published, problem), = during
+    assert problem == ""
+    assert published["profile"] == bot.GENERATION_PROFILE.name
+    assert published["identity"] == bot.GENERATION_IDENTITY
+    assert published["override"] == bot.STARTUP_PROFILE_OVERRIDE
+    assert published["platform"] == bot.ACTIVE_PLATFORM
+    assert not sup.BOT_GENERATION_PUBLISHED_FILE.exists(), "正常結束要收回"
+
+
+class _Degraded(_Lock):
+    degraded = True
+
+
+@pytest.mark.parametrize("lock, batch_lock", [
+    (_Lock(), None),                # 另一個平台的行程握著批次監督權：它才是要比對的那一個
+    (_Lock(), _Degraded()),         # 判不出有沒有別的監督者：可能蓋掉真正那一個的發布
+])
+def test_a_bot_without_a_sure_hold_on_the_batch_publishes_nothing(carry, monkeypatch,
+                                                                   lock, batch_lock):
+    bot, during = _bot_main(monkeypatch, lock=lock, batch_lock=batch_lock)
+    assert bot.main([]) == 0
+    assert during == [(None, "bot 沒有發布它的生成設定")]
+
+
+def test_launcher_stop_forgets_the_batch_carryover(carry, monkeypatch):
+    """`/launcher stop`：被終止的監督者來不及自己清，由 bot 清——掃不到監督者也清。"""
+    import asyncio
+    import discord_bot as bot
+    sup.record_generation_carryover("batch", "v4_5")
+    sup.record_generation_carryover("bot", "v4_5", platform="discord")
+    replies = []
+
+    async def scan():
+        return [], True
+
+    async def reply(_message, text, **_kwargs):
+        replies.append(text)
+    monkeypatch.setattr(bot, "_launcher_scan", scan)
+    monkeypatch.setattr(bot, "safe_reply", reply)
+    asyncio.run(bot._launcher_stop(object()))
+    assert replies
+    assert not carry["batch"].exists()
+    assert carry["discord"].exists(), "bot 那一串不是這個指令停的"
+
+
+def test_stop_forgets_the_batch_carryover():
+    """`/stop` 的停止步驟裡要呼叫 `_forget_batch_carryover`（整個 `cmd_stop` 在行程內跑要
+    替換十幾個協作者，這裡用 AST 釘住呼叫本身，行為由上面那支 `/launcher stop` 的測試量）。"""
+    tree = ast.parse((REPO_ROOT / "axiomatic" / "discord_bot.py").read_text(encoding="utf-8"))
+    stop = next(node for node in ast.walk(tree)
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == "cmd_stop")
+    called = {ast.unparse(arg) for node in ast.walk(stop) if isinstance(node, ast.Call)
+              for arg in node.args}
+    assert "_forget_batch_carryover" in called

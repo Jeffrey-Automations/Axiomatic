@@ -101,6 +101,7 @@ from axiomatic._supervisor import (
     webrunner_exit_made_no_progress,
     acquire_single_instance_lock,
     apply_generation_selection,
+    end_generation_carryover,
     log_retention_sec,
     other_launcher_pids,
     prune_log_by_age,
@@ -429,13 +430,21 @@ def main() -> int:
             say(log, f"supervisor: invalid generation settings: {error}", err=True)
             return 1
 
-        return _supervise(cmd, args.variant, log, backoff_min=backoff_min,
-                          child_env={MODELS_ENV: json.dumps(models),
-                                     "WEBRUNNER_GENERATION_IDENTITY": profile.identity(models)},
-                          backoff_max=backoff_max, healthy_sec=healthy_sec,
-                          rapid_threshold_sec=rapid_threshold_sec,
-                          rapid_giveup=rapid_giveup,
-                          zero_progress_giveup=zero_progress_giveup)
+        rc = _supervise(cmd, args.variant, log, backoff_min=backoff_min,
+                        child_env={MODELS_ENV: json.dumps(models),
+                                   "WEBRUNNER_GENERATION_IDENTITY": profile.identity(models)},
+                        backoff_max=backoff_max, healthy_sec=healthy_sec,
+                        rapid_threshold_sec=rapid_threshold_sec,
+                        rapid_giveup=rapid_giveup,
+                        zero_progress_giveup=zero_progress_giveup)
+        if rc == 0:
+            # The queue ran out or Ctrl+C: the scheduler only relaunches a supervisor on
+            # failure, so rc=0 ends this chain and the carryover record goes. A non-zero exit
+            # (gave up, stood aside) is retried by the scheduler and is still the same wake, so
+            # the record stays. An exception escaping (the supervisor itself crashing) does
+            # **not** clear it — that is exactly the case it exists for.
+            end_generation_carryover(GENERATION_SELECTION_KEY, log)
+        return rc
     finally:
         lock.release()
         if log is not None:

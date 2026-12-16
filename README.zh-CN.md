@@ -320,7 +320,7 @@ py -3 install_autostart.py --remove
 
 先把 `generation_config.example.json` 复制为 `generation_config.json`。`active_profile` 选择默认的出图版本，没有另行指定的启动（登录自动启动、重新开机、直接运行启动器）都使用它。每个 profile 可指定 `model_candidates`、`settings`、四个 `todo` 文件及其 `fallback` 文件。`v5` 示例保留现有队列，`v4_5` 使用独立文件名。更改默认前先停止批处理，修改后重启所有启用的平台进程、webrunner 和独立仪表板。完整字段及示例见[配置说明](docs/config.md)。
 
-也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 为默认），再用 `py -3 wake_autostart.py --profile v4_5` 让**这一次**唤醒的平台 bot 与批次改用 v4_5。该选择不会写回 `active_profile`：唤醒的进程从头到尾使用 v4_5（包括崩溃后重启以及 bot 通过 `/run` 开始的批次），之后的登录、重新开机与不带 `--profile` 的唤醒恢复默认。指定前须停止所有平台的 bot、批次及其监控进程。
+也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 为默认），再用 `py -3 wake_autostart.py --profile v4_5` 让**这一次**唤醒的平台 bot 与批次改用 v4_5。该选择不会写回 `active_profile`：唤醒的进程从头到尾使用 v4_5（包括崩溃后重启以及 bot 通过 `/run` 开始的批次），之后的登录、重新开机与不带 `--profile` 的唤醒恢复默认。指定前须停止所有平台的 bot、批次及其监控进程。监控进程本身在同一次开机、同一个登录会话里崩溃、被任务计划程序重新拉起时也沿用 v4_5；监控进程正常结束（Ctrl+C、队列跑完）、`/stop`、`/launcher stop`、下一次唤醒、重新开机或重新登录之后恢复默认。唯一的例外：bot 已在运行时，`--profile NAME --batch-only` 只要能确认监督批次的那个 bot 也用 NAME（同一套配置与模型列表；那个 bot 启动时会发布自己用的版本），而且没有其他本项目进程（含其他平台的 bot）在运行，就只唤醒批次，否则一律拒绝。
 
 在项目根目录运行以下命令。指定非默认版本前先停止 bot、批次及监控进程；第二行只唤醒平台 bot，之后使用 `/run` 或 `/launcher start` 开始生成图片，批次沿用 bot 的版本和模型列表。在终端运行且未指定 `--profile` 时，可从菜单选择版本，直接按 Enter 使用默认。任务计划程序、管道等非交互运行不会询问。已有项目进程在运行时，脚本会跳过菜单，并且只有确认这些进程也使用当前的默认版本，才会继续唤醒默认版本。
 

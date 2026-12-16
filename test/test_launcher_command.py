@@ -276,9 +276,10 @@ def test_stop_kills_what_the_scan_found(env, monkeypatch):
                         lambda pids: killed.extend(pids) or len(pids))
     asyncio.run(b.cmd_launcher(_fake_message(b.OWNER_USER_ID), "stop"))
     assert killed == [11, 22]
-    # 目前那一輪批次不會跟著停，所以一定要講出來，否則使用者會以為
-    # `/launcher stop` 等於 `/stop`，然後看著圖繼續產出來。
-    assert "/stop" in env.replies[-1]
+    # 監督者把批次放在 `KILL_ON_JOB_CLOSE` 的工作物件裡，監督者一被終止，那一輪批次也跟著
+    # 結束（回覆照實這樣說；以前的「批次會繼續跑完」已經不成立）。要講出來，否則使用者
+    # 不知道剛才那一輪沒有正常收尾。
+    assert "批次也一併結束" in env.replies[-1]
 
 
 class _FakeProc:

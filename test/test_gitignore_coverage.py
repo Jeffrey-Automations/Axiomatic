@@ -125,6 +125,12 @@ _IGNORED_RUNTIME = frozenset({
     # bot 那一份一個平台一個檔，名字由基底推出來，`.gitignore` 另有一條萬用字元蓋住。
     ".generation_selection_bot.json",
     ".generation_selection_batch.json",
+    # The carryover record a supervisor reuses when it is itself relaunched (bound to the boot
+    # and logon session; the bot's is one per platform), and the batch-supervising bot's
+    # published generation profile.
+    ".generation_carryover_bot.json",
+    ".generation_carryover_batch.json",
+    ".bot_generation.json",
     "auth.md",                       # 出圖服務帳密（範本：auth.example.md）
     "discord_bot_token.md",          # Discord bot token（範本同上）
     # 第二個對話平台的 token（範本：telegram_bot_token.example.md）。與上面兩個

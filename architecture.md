@@ -136,7 +136,15 @@
    （`apply_generation_selection`），放進環境變數 `WEBRUNNER_GENERATION_PROFILE`；沒有新鮮
    選擇時連呼叫端帶著的值也拿掉。`stream_child` 每次 spawn 都從 `os.environ` 複製，所以
    重生的子行程與 bot 自己 spawn 的批次都用同一套，`_generation_config` 以這個變數蓋過
-   `active_profile`，`require_current_profile` 也拿啟動時的同一個值重讀。`--list-profiles`
+   `active_profile`，`require_current_profile` 也拿啟動時的同一個值重讀。監督者採用選擇時另寫一份
+   **沿用紀錄**（`record_generation_carryover`，批次一份、bot 一個平台一份，記開機時間、`BootId` 與
+   登入工作階段 LUID），沒有選擇檔時才看（`take_generation_carryover`），三項都對得上才沿用——
+   監督者本身當機被排程器重新拉起來時拿回同一套；rc=0 結束、bot 的 `/stop`／`/launcher stop`
+   （批次那一份）、每一次叫醒、以參數指定的啟動與不能用的選擇檔都會清掉，判不出來一律回預設。
+   拿到批次監督權的 bot 行程啟動時原子寫 `.bot_generation.json`（`publish_bot_generation`：pid、出生
+   時間、版本、識別值、啟動時的覆寫值），正常結束只刪自己寫的；`--profile NAME --batch-only` 在
+   bot 已執行時只有發布確認得了、版本與覆寫值都是 NAME、識別值等於這次批次會算出的，而且掃到的
+   行程都在那個 bot 的祖先鏈（含 `start_platforms.py`）裡時才放行。`--list-profiles`
    只讀取設定。在互動終端機（`_interactive()`：stdin 與 stdout 都是主控台）直接執行、沒帶
    `--profile`、不是 `--presence-only` 時，`_ask_profile()` 先列出 profile 讓人選，結果交給
    `_prepare_profile`，與 `--profile NAME` 同一條路；Enter ＝ 預設，EOF／Ctrl+C ＝ 取消、一筆都

@@ -1205,7 +1205,8 @@ def take_generation_selection(key: str, *, platform: str | None = None,
                       f"（{age:.0f} 秒前寫的），這次用預設生成設定{kept}。")
     return profile.strip(), (
         f"supervisor: 這次啟動使用叫醒時指定的生成設定 {profile.strip()}"
-        f"（之後的重生都沿用；下一次沒有指定的啟動回到預設）{kept}。")
+        f"（之後的重生、以及監督者本身在這次開機裡被重新啟動都沿用；下一次叫醒、"
+        f"正常結束或重新開機之後回到預設）{kept}。")
 
 
 def apply_generation_selection(key: str, log, *, platform: str | None = None,
@@ -1219,11 +1220,27 @@ def apply_generation_selection(key: str, log, *, platform: str | None = None,
     """
     if explicit is None:
         profile, note = take_generation_selection(key, platform=platform)
+        if note is None:
+            # No selection from a wake: this may be a supervisor the scheduler relaunched after
+            # it crashed itself. Only a record written in this boot and logon session counts.
+            profile, note = take_generation_carryover(key, platform=platform)
+        elif profile is not None:
+            problem = _record_carryover_or_say_why(key, platform, profile)
+            if problem:
+                say(log, f"supervisor: {problem}")
+        else:
+            # A selection file that cannot be used still means a wake newer than the
+            # carryover record, so the older record no longer counts.
+            note += _discard_carryover_quietly(key, platform)
     else:
         profile = explicit.strip()
         if not profile:
             raise ValueError("empty generation profile")
         discard_generation_selection(key, platform=platform)
+        # A profile given on the command line (`/launcher start`, `run_batch.py`) is not the
+        # scheduler's chain: it neither writes a carryover record nor reuses one. This process
+        # holds the lock, so the owner of any old record is gone.
+        _discard_carryover_quietly(key, platform)
         note = f"supervisor: 使用啟動參數指定的生成設定 {profile}。"
     if note:
         say(log, note)
@@ -1235,3 +1252,385 @@ def apply_generation_selection(key: str, log, *, platform: str | None = None,
     else:
         os.environ[GENERATION_PROFILE_ENV] = profile
     return profile
+
+
+# ---- A supervisor restarted in the same session keeps this wake's choice ----------------
+# The one-shot selection file is consumed on the first start, so a supervisor that **itself**
+# crashed and was relaunched by the task scheduler's `RestartOnFailure` used to come back on the
+# default. Now, the moment a supervisor adopts a selection it also writes a **carryover record**.
+# The record outlives the supervisor, but it is bound to "this boot" and "this logon session":
+#
+# * a supervisor restarted in the same boot and the same logon session → reuses it;
+# * after a reboot (different boot time / boot id) or a sign-out and sign-in (different logon
+#   session id) → it does not count and is removed;
+# * the supervisor exits with rc=0 (Ctrl+C, the queue ran out) → removed. The scheduler only
+#   restarts on failure, so "rc=0" is exactly "will not be relaunched"; a non-zero exit (gave up,
+#   stood aside) is retried by the scheduler and is still the same wake, so it is kept;
+# * the bot's `/stop` and `/launcher stop` (which terminate the batch supervisor before it can
+#   clean up) → the batch record is removed;
+# * any `wake_autostart.py` wake (with or without `--profile`) → the records of the supervisors
+#   it wakes are removed;
+# * a start whose profile is given on the command line (`start_webrunner.py --profile`) → removed,
+#   and none is written.
+#
+# Anything undecidable (the boot time or the logon session cannot be read) counts as "does not
+# match": back to the default, which is the behaviour before this existed, so an old choice never
+# turns up where it does not belong.
+#
+# One record per supervisor, exactly like the selection files: the batch has one, and the bot
+# has one per platform (`.generation_carryover_bot.<platform>.json`, derived from the base name).
+# They live at the repo root for the same reason as the selection files.
+BOT_GENERATION_CARRYOVER_FILE = PROJECT_ROOT / ".generation_carryover_bot.json"
+BATCH_GENERATION_CARRYOVER_FILE = PROJECT_ROOT / ".generation_carryover_batch.json"
+# Boot-time tolerance (seconds) when only the boot time can be compared. On Windows
+# `psutil.boot_time()` is "now minus uptime", which jitters by a second or two within one boot;
+# two boots are at least "the 30-second logon trigger delay plus shutdown and startup" apart.
+_BOOT_TIME_TOLERANCE_SEC = 10.0
+# With a matching boot id (Windows `BootId`) the tolerance widens to absorb a large clock
+# correction after boot: the id does not depend on the wall clock, the boot time is only a
+# second check.
+_BOOT_TIME_TOLERANCE_WITH_ID_SEC = 300.0
+
+
+def generation_carryover_file(key: str, platform: str | None = None) -> Path:
+    """The carryover record of `key` / `platform` (same keys as `generation_selection_tag`).
+
+    The module constants are looked up at call time, so a test redirecting them takes effect."""
+    generation_selection_tag(key, platform)
+    if key == "batch":
+        return BATCH_GENERATION_CARRYOVER_FILE
+    base = BOT_GENERATION_CARRYOVER_FILE
+    return base.with_name(f"{base.stem}.{platform}{base.suffix}")
+
+
+def _boot_id() -> int | None:
+    """The per-boot counter Windows increments (`PrefetchParameters\\BootId`); None if unreadable."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Session Manager"
+                            r"\Memory Management\PrefetchParameters") as handle:
+            value, kind = winreg.QueryValueEx(handle, "BootId")
+    except (ImportError, OSError):
+        return None
+    return value if kind == 4 and isinstance(value, int) else None    # 4 = REG_DWORD
+
+
+def _boot_time() -> float | None:
+    try:
+        import psutil
+        value = float(psutil.boot_time())
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _logon_session_id() -> int | None:
+    """The logon session this process's token belongs to (`TOKEN_STATISTICS.AuthenticationId`).
+
+    A supervisor started by the scheduler, relaunched by `RestartOnFailure`, or started by the
+    user in a normal terminal all share one value within one sign-in; signing out and back in
+    gives a new one. Not Windows, or unreadable → None. Every HANDLE is declared pointer-wide
+    (`CLAUDE.md`, Windows PID liveness: the default `c_int` truncates it).
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Luid(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _TokenStatistics(ctypes.Structure):
+            _fields_ = [("TokenId", _Luid), ("AuthenticationId", _Luid),
+                        ("ExpirationTime", ctypes.c_longlong), ("TokenType", ctypes.c_int),
+                        ("ImpersonationLevel", ctypes.c_int),
+                        ("DynamicCharged", wintypes.DWORD),
+                        ("DynamicAvailable", wintypes.DWORD),
+                        ("GroupCount", wintypes.DWORD), ("PrivilegeCount", wintypes.DWORD),
+                        ("ModifiedId", _Luid)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                              ctypes.POINTER(wintypes.HANDLE)]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                 ctypes.c_void_p, wintypes.DWORD,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008,   # TOKEN_QUERY
+                                         ctypes.byref(token)):
+            return None
+        try:
+            stats = _TokenStatistics()
+            needed = wintypes.DWORD()
+            if not advapi32.GetTokenInformation(token, 10,                       # TokenStatistics
+                                                ctypes.byref(stats), ctypes.sizeof(stats),
+                                                ctypes.byref(needed)):
+                return None
+        finally:
+            kernel32.CloseHandle(token)
+    except (ImportError, OSError, AttributeError, ValueError):
+        return None
+    luid = stats.AuthenticationId
+    return (luid.HighPart << 32) | luid.LowPart
+
+
+def session_marker() -> dict:
+    """A fingerprint of "this boot, this logon session"; a field that cannot be read is None."""
+    return {"boot_time": _boot_time(), "boot_id": _boot_id(), "logon": _logon_session_id()}
+
+
+def _plain_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _same_session(recorded: dict, current: dict) -> tuple[bool, str]:
+    """Is the `recorded` fingerprint the boot and logon session described by `current`?
+
+    Anything undecidable is False: a misplaced carryover (an old choice turning up) costs more
+    than falling back to the default.
+    """
+    now_boot = current.get("boot_time")
+    then_boot = recorded.get("boot_time")
+    if (not isinstance(now_boot, (int, float)) or isinstance(now_boot, bool)
+            or not math.isfinite(now_boot)):
+        return False, "讀不到這次的開機時間"
+    if (not isinstance(then_boot, (int, float)) or isinstance(then_boot, bool)
+            or not math.isfinite(then_boot)):
+        return False, "紀錄沒有開機時間"
+    tolerance = _BOOT_TIME_TOLERANCE_SEC
+    now_id, then_id = current.get("boot_id"), recorded.get("boot_id")
+    if _plain_int(now_id) and _plain_int(then_id):
+        if now_id != then_id:
+            return False, "是上一次開機留下的"
+        tolerance = _BOOT_TIME_TOLERANCE_WITH_ID_SEC
+    if abs(now_boot - then_boot) > tolerance:
+        return False, "是上一次開機留下的"
+    now_logon, then_logon = current.get("logon"), recorded.get("logon")
+    if now_logon is None and then_logon is None:
+        return True, ""                          # a platform with no logon sessions at all
+    if not (_plain_int(now_logon) and _plain_int(then_logon)):
+        return False, "無法確認是不是同一個登入工作階段"
+    if now_logon != then_logon:
+        return False, "是上一個登入工作階段留下的"
+    return True, ""
+
+
+def _write_json_atomically(path: Path, payload: dict) -> None:
+    """Same-directory temp file → `os.replace`; raises `OSError`, never leaves the temp behind."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                     dir=path.parent, prefix=".generation-",
+                                     suffix=".tmp") as handle:
+        temporary = Path(handle.name)
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    try:
+        try:
+            from _shared_files import replace_retry
+        except ImportError:
+            from ._shared_files import replace_retry
+        replace_retry(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def record_generation_carryover(key: str, profile: str, *, platform: str | None = None,
+                                marker: dict | None = None) -> Path:
+    """Write the carryover record of `key` / `platform` atomically; raises `OSError`."""
+    path = generation_carryover_file(key, platform)
+    payload = {"task": generation_selection_tag(key, platform), "profile": profile,
+               "written": time.time(),
+               **(session_marker() if marker is None else marker)}
+    _write_json_atomically(path, payload)
+    return path
+
+
+def discard_generation_carryover(key: str, *, platform: str | None = None) -> bool:
+    """Remove the carryover record; False if it was not there. Raises `OSError` if it cannot.
+
+    Checks for existence first, so nothing is written when there is nothing to remove (the
+    suite's repo-write guard watches write events)."""
+    path = generation_carryover_file(key, platform)
+    if not path.exists():
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _discard_carryover_quietly(key: str, platform: str | None) -> str:
+    """Remove the record; returns a clause for the log line if it could not be removed."""
+    try:
+        discard_generation_carryover(key, platform=platform)
+    except OSError as error:
+        return f"；沿用紀錄刪不掉（{type(error).__name__}）"
+    return ""
+
+
+def _record_carryover_or_say_why(key: str, platform: str | None, profile: str) -> str:
+    """Write the record; returns a sentence if it could not be written (the start goes on, only
+    a restart of the supervisor itself would then fall back to the default)."""
+    try:
+        record_generation_carryover(key, profile, platform=platform)
+    except OSError as error:
+        return (f"生成設定沿用紀錄寫不進去（{type(error).__name__}），監督者本身若在這次開機"
+                f"裡被重新啟動會回到預設生成設定。")
+    return ""
+
+
+def take_generation_carryover(key: str, *, platform: str | None = None,
+                              marker: dict | None = None) -> tuple[str | None, str | None]:
+    """Read the carryover record of `key` / `platform`; returns `(profile, log line)`.
+
+    No file → `(None, None)` and nothing happens. Same boot, same logon session, well-formed and
+    addressed to this supervisor → reused (**not removed**: the next restart needs it too).
+    Anything else is removed, falls back to the default and says why.
+    """
+    path = generation_carryover_file(key, platform)
+    tag = generation_selection_tag(key, platform)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, None
+    except (OSError, UnicodeDecodeError) as error:
+        return None, (f"supervisor: 生成設定沿用紀錄讀不出來（{type(error).__name__}），"
+                      f"這次用預設生成設定{_discard_carryover_quietly(key, platform)}。")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    profile = data.get("profile") if isinstance(data, dict) else None
+    if (not isinstance(profile, str) or not profile.strip()
+            or data.get("task") != tag):
+        return None, (f"supervisor: 生成設定沿用紀錄格式不對，這次用預設生成設定"
+                      f"{_discard_carryover_quietly(key, platform)}。")
+    same, why = _same_session(data, session_marker() if marker is None else marker)
+    if not same:
+        return None, (f"supervisor: 生成設定沿用紀錄（{profile.strip()}）{why}，"
+                      f"這次用預設生成設定{_discard_carryover_quietly(key, platform)}。")
+    return profile.strip(), (
+        f"supervisor: 沿用這次開機稍早叫醒時指定的生成設定 {profile.strip()}"
+        f"（監督者本身重新啟動過；正常結束、停止或下一次叫醒會清掉）。")
+
+
+def end_generation_carryover(key: str, log, *, platform: str | None = None) -> None:
+    """Call when the supervisor exits with rc=0: the chain ends here and no later start may
+    reuse it. Never raises."""
+    try:
+        removed = discard_generation_carryover(key, platform=platform)
+    except OSError as error:
+        say(log, f"supervisor: 生成設定沿用紀錄刪不掉（{type(error).__name__}）；"
+                 f"下一次在同一個登入工作階段裡啟動仍會沿用它。", err=True)
+        return
+    if removed:
+        say(log, "supervisor: 正常結束，清掉生成設定沿用紀錄；下一次沒有指定的啟動回到預設。")
+
+
+# ---- The batch-supervising bot publishes which generation profile it runs ----------------
+# `wake_autostart.py --profile NAME --batch-only` used to refuse whenever a bot was running: there
+# was no way to tell which profile that bot used. Now the bot process that holds the batch
+# supervision lock (`discord_bot._claim_batch_supervision`, the only process that starts, adopts
+# or stops the batch) writes this file atomically at startup and withdraws it on a clean exit.
+# Other platform processes stand aside from the batch and publish nothing, so there is one file,
+# at the repo root, like the batch lock itself. The waker lets the wake through only when it can
+# **positively confirm** the running bot is on NAME (and its loaded settings and model list are
+# the ones this batch would use). A file left behind by a crash is rejected by the reader: the
+# recorded pid must be alive and its creation time must equal the one recorded at publication
+# (a reused PID always has a different creation time).
+BOT_GENERATION_PUBLISHED_FILE = PROJECT_ROOT / ".bot_generation.json"
+# The creation time recorded by the publisher and the one the reader sees are the same psutil
+# value; any difference comes from float rounding and clock resolution.
+_PUBLISHED_CREATE_TIME_SLACK_SEC = 1.0
+
+
+def _process_create_time(pid: int) -> float | None:
+    """`pid`'s creation time; gone, no psutil or access denied → None (= unknown)."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        value = float(psutil.Process(pid).create_time())
+    except (psutil.Error, OSError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def publish_bot_generation(profile: str, identity: str, *, override: str | None,
+                           platform: str | None = None) -> Path:
+    """Called by the batch-supervising bot at startup: atomically records its pid, creation time
+    and generation profile. Raises `OSError`.
+
+    `override` is the `GENERATION_PROFILE_ENV` the bot inherited at startup (put there by its
+    supervisor and never changed afterwards) — the waker relies on it to know that the bot the
+    supervisor respawns next will still be on the same profile."""
+    path = BOT_GENERATION_PUBLISHED_FILE
+    pid = os.getpid()
+    _write_json_atomically(path, {
+        "pid": pid, "create_time": _process_create_time(pid), "profile": profile,
+        "identity": identity, "override": override, "platform": platform,
+        "written": time.time()})
+    return path
+
+
+def withdraw_bot_generation() -> bool:
+    """Called by the bot on a clean exit: removes the file only if this process wrote it
+    (never raises). Returns whether it removed it."""
+    path = BOT_GENERATION_PUBLISHED_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("pid") != os.getpid():
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def read_bot_generation() -> tuple[dict | None, str]:
+    """Read the bot's publication; confirmed → `(data, "")`, otherwise `(None, reason)`.
+
+    "Confirmed" means: well-formed, the recorded pid is alive and its creation time is the one
+    recorded at publication. Anything undecidable (unreadable, no psutil, access denied) is None
+    — the caller needs a positive confirmation.
+    """
+    path = BOT_GENERATION_PUBLISHED_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "bot 沒有發布它的生成設定"
+    except (OSError, UnicodeDecodeError) as error:
+        return None, f"bot 發布的生成設定讀不出來（{type(error).__name__}）"
+    except ValueError:
+        return None, "bot 發布的生成設定格式不對"
+    if not isinstance(data, dict):
+        return None, "bot 發布的生成設定格式不對"
+    pid, born = data.get("pid"), data.get("create_time")
+    override = data.get("override")
+    if (not _plain_int(pid) or pid <= 0
+            or not isinstance(born, (int, float)) or isinstance(born, bool)
+            or not math.isfinite(born)
+            or not all(isinstance(data.get(field), str) and data[field].strip()
+                       for field in ("profile", "identity"))
+            or not (override is None or isinstance(override, str))):
+        return None, "bot 發布的生成設定格式不對（或沒有記下出生時間）"
+    actual = _process_create_time(pid)
+    if actual is None:
+        return None, "發布生成設定的 bot 已經不在，或無法確認它還在"
+    if abs(actual - born) > _PUBLISHED_CREATE_TIME_SLACK_SEC:
+        return None, "發布生成設定的 bot 已經不在（那個 pid 現在是別的行程）"
+    return data, ""

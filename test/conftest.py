@@ -340,6 +340,12 @@ _SIDE_EFFECT_LOGS = (
     # 平台一個檔，名字由這個基底推出來，所以導開基底就全部導開。
     ("_supervisor", "BOT_GENERATION_SELECTION_FILE"),
     ("_supervisor", "BATCH_GENERATION_SELECTION_FILE"),
+    # Same family: the carryover records a supervisor writes when it adopts a selection (the
+    # launchers' `main()` and the bot's `/stop` remove them), and the profile the
+    # batch-supervising bot publishes (`discord_bot.main()` writes it and removes it on exit).
+    ("_supervisor", "BOT_GENERATION_CARRYOVER_FILE"),
+    ("_supervisor", "BATCH_GENERATION_CARRYOVER_FILE"),
+    ("_supervisor", "BOT_GENERATION_PUBLISHED_FILE"),
 )
 
 

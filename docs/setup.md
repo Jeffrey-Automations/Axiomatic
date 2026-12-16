@@ -226,8 +226,8 @@ py -3 install_autostart.py --remove     # 移除
 後，執行 `py -3 wake_autostart.py --profile v4_5`，即可用 v4_5 叫醒已註冊的工作，也能
 搭配 `--bot-only` 或 `--batch-only`。這個選擇**只管這一次**：叫醒起來的行程從頭到尾用
 v4_5（含當機重生與 bot 用 `/run` 開始的批次），`generation_config.json` 不會被改寫，
-之後的登入、重新開機與不帶 `--profile` 的叫醒都回到 `active_profile` 的預設；完整規則見
-{doc}`config`。
+之後的登入、重新開機與不帶 `--profile` 的叫醒都回到 `active_profile` 的預設；監督者本身
+當機、在同一次開機與登入裡被排程器重新拉起來時沿用這一次的版本。完整規則見 {doc}`config`。
 在終端機直接執行 `py -3 wake_autostart.py` 而不帶 `--profile` 時，會先列出版本讓你選
 （Enter 用預設），效果與 `--profile` 相同；排程器等非互動執行或已有行程在跑時不會詢問。
 
@@ -239,8 +239,9 @@ py -3 wake_autostart.py --profile v4_5 --bot-only
 ```
 
 第一行只顯示版本，`*` 是預設。第二行用 v4_5 啟動已註冊的平台 bot；之後用 `/run` 開始
-產圖，bot 開始的批次沿用 v4_5。bot 已經在跑時再執行 `--profile v4_5 --batch-only` 會被
-拒絕（看不出在跑的 bot 用的是哪一套）。若要改成其他版本，須再次停止所有平台 bot、
+產圖，bot 開始的批次沿用 v4_5。bot 已經在跑時再執行 `--profile v4_5 --batch-only`，只有在
+確認監督批次的那個 bot 也用 v4_5、而且沒有其他本專案行程（含別的平台的 bot）在跑時才會只叫醒
+批次，否則照樣拒絕。若要改成其他版本，須再次停止所有平台 bot、
 批次及監督者。`--list-profiles` 與 `--profile` 不能同時使用。列出名稱成功只表示設定
 可列舉，不代表排程已註冊、提示詞已備妥或網站支援所有設定。
 

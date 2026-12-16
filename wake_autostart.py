@@ -34,10 +34,15 @@
 持久的預設值，這支腳本不改它；NAME 經由每支監督者各一個一次性選擇檔交過去（排程器
 不轉送環境變數），bot 的監督者一個平台一支，所以也是一個平台一份。監督者啟動時讀掉，
 整個生命週期的子孫（重生的子行程、週期重啟的瀏覽器、bot 自己 spawn 的批次）都用 NAME。
-之後沒有指定的叫醒、登入觸發、重新開機一律照預設。
+之後沒有指定的叫醒、登入觸發、重新開機一律照預設。監督者**本身**掛掉、在同一次開機與
+同一個登入工作階段裡被排程器重新拉起來時，沿用那一次的 NAME（`_supervisor` 的沿用紀錄，
+批次一份、bot 一個平台一份）；任何一次叫醒都會先清掉它要叫醒的那幾支的沿用紀錄。
 
-叫醒預設版本前，會先確認正在執行的專案行程也用預設。
-需要沿用現有 bot 的設定時，在 bot 上使用 `/run` 或 `/launcher start`。
+叫醒預設版本前，會先確認正在執行的專案行程也用預設。bot 已經在跑時，
+`--profile NAME --batch-only` 只有在能正面確認**監督批次的那個 bot**就是用 NAME（它發布的
+生成設定、模型清單與這次批次會用的完全相同），而且在跑的本專案行程全都是那個 bot 與它上面
+那一串監督者時才放行；其他平台的行程也在跑、或任何一項確認不了，照舊拒絕。
+需要沿用現有 bot 的設定時，也可以在 bot 上使用 `/run` 或 `/launcher start`。
 """
 from __future__ import annotations
 
@@ -53,7 +58,8 @@ import time
 from install_autostart import (BATCH_TASK, bot_task, _schtasks,
                                _wanted_task_names)
 from axiomatic._supervisor import (
-    GENERATION_PROFILE_ENV, GENERATION_SELECTION_TTL_SEC, discard_generation_selection, other_launcher_pids,
+    GENERATION_PROFILE_ENV, GENERATION_SELECTION_TTL_SEC, discard_generation_carryover,
+    discard_generation_selection, other_launcher_pids, read_bot_generation,
     write_generation_selection,
 )
 from axiomatic._process_control import (
@@ -306,12 +312,117 @@ def _python_module_argument(cmdline: list[str]) -> str | None:
     return None
 
 
-def _require_compatible_profile(*, allow_default: bool, default_wake: bool = False) -> None:
-    # 執行中的監督者可能沿用上次指定的 profile。預設值無法證明它們會用同一套。
+# The scripts that make up a bot's chain of processes: the bot itself, its per-platform
+# supervisor, and `start_platforms.py`, which starts every platform's supervisor.
+_BOT_SCRIPTS = ("start_platforms.py", "start_discord_bot.py", "discord_bot.py")
+# How many levels to climb from the bot: bot → `.venv` shim → supervisor → shim →
+# `start_platforms.py` → shim.
+_BOT_LINEAGE_DEPTH = 6
+# A parent may not be born after its child (Windows keeps a stale ppid after the parent exits,
+# and the PID may have been reused).
+_LINEAGE_BIRTH_SLACK_SEC = 1.0
+
+
+def _require_compatible_profile(*, allow_default: bool, default_wake: bool = False,
+                                batch_only_profile: tuple[str, dict] | None = None) -> None:
+    """Raise `RuntimeError` if a project process would block this wake.
+
+    `batch_only_profile=(NAME, config)`: wake only the batch, on a non-default NAME. Then a
+    running bot does not necessarily block: when the batch-supervising bot's publication
+    positively confirms NAME, that bot, its shims and the supervisors above it are let through.
+    Every other project process (the batch, another platform's bot) still blocks, and so does an
+    incomplete scan.
+    """
+    # A running supervisor may still be on the profile it was given last time. The default
+    # alone cannot prove they use the same one.
     pids, complete = _profile_processes(allow_default=allow_default, default_wake=default_wake)
-    if pids or not complete:
-        raise RuntimeError("已有專案行程在使用其他設定，或無法確認行程狀態。"
-                           "要沿用現有 bot 的生成設定請用 /run，要換設定請先全部停止。")
+    if not pids and complete:
+        return
+    if batch_only_profile is not None and complete:
+        name, config = batch_only_profile
+        lineage = _confirmed_bot_lineage(name, config)
+        unexplained = sorted(set(pids) - lineage)
+        if not unexplained:
+            print(f"執行中的 bot 也使用生成 profile {name}，只叫醒批次。")
+            return
+        raise RuntimeError("除了監督批次、使用同一套設定的 bot 之外，還有本專案行程在執行"
+                           f"（pid {_pid_text(unexplained)}；其他平台的行程也算）。"
+                           "先停止它們再叫醒批次。")
+    raise RuntimeError("已有專案行程在使用其他設定，或無法確認行程狀態。"
+                       "要沿用現有 bot 的生成設定請用 /run，要換設定請先全部停止。")
+
+
+def _batch_identity(name: str, config: dict) -> str:
+    """The generation identity this wake's batch supervisor will compute (the same recipe as
+    `start_webrunner.main` without `--models-json`)."""
+    from axiomatic._batch_config import load_batch_config
+    from axiomatic._generation_config import parse_generation_profile
+    profile = parse_generation_profile(config, GENERATION_CONFIG_FILE.parent, profile=name)
+    return profile.identity(profile.resolve_models(load_batch_config()["model_candidates"]))
+
+
+def _confirmed_bot_lineage(name: str, config: dict) -> set[int]:
+    """When "the running batch-supervising bot is on NAME" can be positively confirmed, return
+    the pids of that bot and the chain of supervisors above it.
+
+    Raises `RuntimeError` naming the check that failed. All of these must hold:
+
+    * the bot's publication can be read, its recorded pid is alive and the creation time
+      matches (`read_bot_generation`);
+    * the published profile is NAME, **and** the override the bot inherited at startup is NAME
+      too — the latter means its supervisor's environment is NAME, so the bot it respawns next
+      is on NAME as well (a bot with no override whose default merely happens to be NAME would
+      switch profile after a respawn once the default changes);
+    * the published identity equals the one this batch will compute (same settings, same model
+      list). Otherwise the bot would treat this batch as "other settings" and refuse to adopt it.
+    """
+    published, problem = read_bot_generation()
+    if published is None:
+        raise RuntimeError(f"bot 已在執行，但無法確認它的生成設定：{problem}。"
+                           "要沿用 bot 的設定請用 /run，要換設定請先全部停止。")
+    if published["profile"] != name or published.get("override") != name:
+        raise RuntimeError(f"執行中的 bot 使用的生成設定不是 {name}。"
+                           "要沿用 bot 的設定請用 /run，要換設定請先全部停止。")
+    try:
+        expected = _batch_identity(name, config)
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"無法算出這次批次的生成設定：{error}") from error
+    if published["identity"] != expected:
+        raise RuntimeError(f"執行中的 bot 載入的 {name} 與現在的設定（或模型清單）不同。"
+                           "重新啟動 bot，或用 bot 的 /run。")
+    return _bot_process_lineage(published["pid"])
+
+
+def _bot_process_lineage(pid: int) -> set[int]:
+    """`pid` (the publishing bot) plus the consecutive ancestors that run the bot, its
+    supervisor or `start_platforms.py`.
+
+    Only walks edges where the parent was born before the child, and stops at the first step it
+    cannot read — a process left out is treated by the caller as an unexplained project process
+    and blocks, so stopping early only makes it more conservative.
+    """
+    lineage = {pid}
+    try:
+        import psutil
+    except ImportError:
+        return lineage
+    try:
+        child = psutil.Process(pid)
+        for _depth in range(_BOT_LINEAGE_DEPTH):
+            parent = child.parent()
+            if parent is None:
+                break
+            cmdline = parent.cmdline()
+            if not (cmdline and looks_like_python_process(parent.name())
+                    and cmdline_runs_script(cmdline, _BOT_SCRIPTS)):
+                break
+            if parent.create_time() > child.create_time() + _LINEAGE_BIRTH_SLACK_SEC:
+                break
+            lineage.add(parent.pid)
+            child = parent
+    except (psutil.Error, OSError, ValueError):
+        pass                    # stop here; the caller blocks any ancestor left out
+    return lineage
 
 
 def _prepare_profile(name: str, targets: list[str]) -> list[str]:
@@ -330,7 +441,10 @@ def _prepare_profile(name: str, targets: list[str]) -> list[str]:
     from axiomatic._generation_config import parse_generation_profile
     parse_generation_profile(data, GENERATION_CONFIG_FILE.parent, profile=name)
     default = data.get("active_profile")
-    _require_compatible_profile(allow_default=name == default)
+    batch_only = targets == [BATCH_TASK[0]] and name != default
+    _require_compatible_profile(
+        allow_default=name == default,
+        batch_only_profile=(name, data) if batch_only else None)
     if default == name:
         _discard_selections(targets)
         print(f"生成 profile {name} 就是預設，照預設啟動。")
@@ -342,13 +456,16 @@ def _prepare_profile(name: str, targets: list[str]) -> list[str]:
     try:
         for task_name in targets:
             key, platform = selection_target(task_name)
+            # An old carryover record belongs to a supervisor chain that is gone; the new one is
+            # written by the supervisor when it reads the selection.
+            discard_generation_carryover(key, platform=platform)
             write_generation_selection(key, name, platform=platform)
             written.append(task_name)
     except OSError:
         _discard_selections(written)
         raise
-    print(f"這次叫醒的行程使用生成 profile {name}；之後沒有指定 --profile 的啟動"
-          f"（含登入、重新開機）照預設 {default} 啟動。")
+    print(f"這次叫醒的行程使用生成 profile {name}（監督者本身在這次開機裡被重新啟動也沿用）；"
+          f"之後沒有指定 --profile 的叫醒、登入與重新開機照預設 {default} 啟動。")
     return written
 
 
@@ -400,7 +517,13 @@ def _ask_profile() -> str | None:
 
 
 def _discard_selections(targets: list[str]) -> None:
-    """清掉這些工作的監督者的選擇檔（best-effort；清不掉只印一行，靠時效兜底）。"""
+    """Clear the selection files and carryover records of these tasks' supervisors
+    (best-effort; a failure only prints a line).
+
+    A selection file expires on its own; a carryover record only expires with the boot or the
+    logon session — left in place, a supervisor relaunched in this sign-in would still reuse it,
+    so that failure is said out loud.
+    """
     for task_name in targets:
         key, platform = selection_target(task_name)
         try:
@@ -408,6 +531,11 @@ def _discard_selections(targets: list[str]) -> None:
         except OSError as error:
             print(f"{task_name}：舊的生成設定選擇刪不掉（{error!r}），"
                   f"{GENERATION_SELECTION_TTL_SEC:.0f} 秒後會自動失效。", file=sys.stderr)
+        try:
+            discard_generation_carryover(key, platform=platform)
+        except OSError as error:
+            print(f"{task_name}：舊的生成設定沿用紀錄刪不掉（{error!r}），"
+                  "重新開機或重新登入之後才會失效。", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
