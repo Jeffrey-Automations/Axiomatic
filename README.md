@@ -1,9 +1,5 @@
 # Axiomatic
 
-Requires `je_web_runner>=0.0.95` and `je-auto-control>=1.0.4`. Set `webrunner_path` only to prefer a local library checkout; otherwise the installed package works directly. Exit code 5 means setup is incomplete; code 6 means a single-image server completed and the batch supervisor should restart it.
-
-Delete, clear and reset actions require confirmation, can be cancelled, and expire after 60 seconds. Permissions are checked again before execution. `/queue` and `/eta` use status cards. Abort stops child processes, queued turns and API calls. The batch runner now has one implementation; abnormal exits restart with backoff.
-
 **English** · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 **A chat-operated automation host.** You talk to a machine from whatever chat
@@ -105,7 +101,7 @@ import those, because they are standalone, stateless, driver-agnostic code.
 | File | Purpose |
 |---|---|
 | `axiomatic/webrunner_je_only.py` | The single batch runner, using the browser automation library |
-| `axiomatic/_webrunner_shared.py` | The core both variants share: DOM work, pure helpers, the batch loop — driver-agnostic |
+| `axiomatic/_webrunner_shared.py` | The batch runner's core: DOM work, pure helpers, the batch loop — driver-agnostic |
 
 **Launchers** (repo root)
 
@@ -122,22 +118,20 @@ import those, because they are standalone, stateless, driver-agnostic code.
 <!-- section: requirements -->
 ## Requirements
 
-Requires **Python 3.13+**.
-
-Windows with Python 3.11 or newer, a browser, and the packages in
-`requirements.txt`. `requirements.txt` pins nothing — a fresh clone gets the
+Windows with **Python 3.13 or newer** (the docs and the maintainer use the `py -3`
+launcher), a browser, and the packages in `requirements.txt`. `requirements.txt` pins nothing — a fresh clone gets the
 current release of each package — but it floors anything with a known
 advisory this project can actually reach.
 
 | Package | Used for |
 |---|---|
 | `selenium` | Browser driving through the shared facade |
-| `je_web_runner` | Browser driving in the wrapper variant |
+| `je_web_runner` | The browser automation library the batch runner drives (`>=0.0.95`) |
 | `urllib3` | The browser core catches `ReadTimeoutError` directly |
 | `discord.py` | Transport and event loop for the platform that has a native slash menu |
 | `aiohttp` | Outbound API calls, and the long-polling transport other platforms use |
 | `psutil` | Process liveness probing and window matching (**required**) |
-| `je-auto-control` | The **only** desktop-automation implementation: mouse, keyboard, windows, clipboard, OCR, image location |
+| `je-auto-control` | (`>=1.0.4`) The **only** desktop-automation implementation: mouse, keyboard, windows, clipboard, OCR, image location |
 | `pytesseract` | OCR wrapper for `/locate text find\|click\|wait`. The pip package alone is not enough — the engine must be installed and on PATH; without it those three reply with a generic notice instead of crashing |
 | `comtypes` | Element location for `/locate ui …`. If it cannot be installed, that family replies generically and the other location methods keep working |
 | `Pillow` | Builds the 2×2 mosaic for `/grid` |
@@ -145,15 +139,24 @@ advisory this project can actually reach.
 | `simpleeval` | `/fun calc` — a safe evaluator, not `eval` |
 | `anthropic` | The `api` answering backend (optional; without it the bot still starts and that path degrades with a notice) |
 | `matplotlib` | Compatibility tests for the older token-chart helper |
+| `packaging` | Version comparison in the dependency audit (`axiomatic/audit_dependencies.py`) |
 
-The browser-automation library is imported by the two batch runners through
-`sys.path`, from a **sibling checkout** or from `WEBRUNNER_PATH`:
+The installed `je_web_runner` package works on its own. A local checkout of the
+library is used first only when one is found, in this order
+(`axiomatic/_webrunner_location.py`):
+
+1. the `WEBRUNNER_PATH` environment variable;
+2. `webrunner_path` in `bot_config.json`;
+3. a sibling checkout next to this repository:
 
 ```
 <parent>/
 ├── Axiomatic/    ← this repo
-└── WebRunner/    ← sibling checkout
+└── WebRunner/    ← sibling checkout (optional)
 ```
+
+A folder named by 1 or 2 that does not exist is skipped with a warning; with none
+of the three present, the installed package is used.
 
 ---
 
@@ -338,7 +341,8 @@ py -3 install_autostart.py --remove
 ```
 
 This registers one task per enabled platform (`\Axiomatic\Bot-<platform>`)
-plus one for the batch (`\Axiomatic\Batch`). The trigger is **logon**, not
+plus one for the batch (`\Axiomatic\Batch`). `--status` prints in the console's
+output code page, UTF-8 consoles included. The trigger is **logon**, not
 boot: the batch needs a real interactive desktop for the browser.
 
 ---
@@ -399,8 +403,6 @@ would read back as several entries.
 <!-- section: commands -->
 ## Commands
 
-For an image target in `/locate gone`, upload the template with `template`, optionally set the similarity threshold with `target` (default 0.9), and set the wait with `seconds`; text and window targets still require `target`. Backend aborts, timeouts, cancelled turns, and host-command timeouts also stop identifiable descendants. `install_autostart.py --status` follows the console output code page, including UTF-8 consoles.
-
 On a platform with a native slash menu the commands are **slash commands**:
 typing `/` autocompletes them and arguments are type- and range-checked before
 they are sent. On a platform without one, the same commands are reached through
@@ -429,6 +431,12 @@ command detail is in [`COMMANDS.md`](COMMANDS.md), in
 
 > **Every reply is generic**: no service names, no host paths, no file names,
 > no PIDs, no raw exception text. Full detail goes to stderr and the log only.
+
+Delete, clear and reset actions ask for confirmation first: the request can be
+cancelled, expires after 60 seconds, and permissions are checked again before it
+runs. Aborts, timeouts and cancelled turns of the answering backend, and timed-out
+host commands, also stop the child processes they started (the identifiable
+descendants), queued turns and API calls.
 
 ### 🔒 Channel-scoped
 
@@ -462,6 +470,10 @@ command detail is in [`COMMANDS.md`](COMMANDS.md), in
 | **Conditional watches** | `/watch clip\|job\|list\|pixel\|port\|process\|stop\|text\|ui\|window` |
 | **Timed schedules** | `/schedule add\|list\|remove\|run` |
 | **Standalone supervisor** | `/launcher start\|status\|stop` |
+
+For an image target in `/locate gone`, upload the template with `template`, optionally
+set the similarity threshold with `target` (default 0.9), and set the wait with
+`seconds`; text and window targets still require `target`.
 
 ### 🌐 Anywhere
 
@@ -520,7 +532,8 @@ Writes go through the backup mechanism, so `/sys undo` can restore them.
 ### Reply layout
 
 Status replies are cards: a title, a status colour, sectioned fields and a
-footer note (`/sys health`, `/gen plan`, `/dorossi running`, `/out stats`). A
+footer note (`/sys health`, `/gen plan`, `/dorossi running`, `/out stats`,
+`/queue`, `/eta`). A
 list longer than one card is paged, with ◀ ▶ buttons under the message that only
 the person who ran the command can press; they stop working after 5 idle
 minutes. That is why `/gen plan [n]` can list up to 500 pairs. Platforms without
@@ -602,8 +615,6 @@ moment a process disappears — there is no stale-flag state to clean up:
 
 ---
 
-Model selection can search aliases from all providers and switches provider automatically. Model and effort changes during a task take effect on the next round. Usage reports also include separately opened local CLI sessions and subagents; do not add this total to the overlapping bot ledger. Tokens include caches; costs are API-rate estimates, not subscription charges.
-
 <!-- section: worked-examples -->
 ## Worked examples
 
@@ -638,7 +649,9 @@ rest is owner-only session management:
 `/dorossi session continue all` resumes every interrupted autonomous loop at
 once — **including ones you aborted**; archive a session with
 `/dorossi session delete` to keep it out. `/dorossi ai` switches provider and
-`/dorossi model` switches model for one session. A turn that hits the
+`/dorossi model` switches model for one session; model selection searches the
+aliases of every provider and switches provider automatically, and a model or
+effort change made during a task takes effect at the next round. A turn that hits the
 plan usage limit **parks itself** in the queue with a wall-clock re-run time and
 comes back on its own — `/dorossi queue show` lists parked turns and
 `/dorossi queue remove` (by id) cancels one.
@@ -648,7 +661,10 @@ Antigravity CLI (`agy`) and requires `dorossi_cc_tools=full`; its tool isolation
 cannot be guaranteed in `off` mode. `/dorossi tokens` shows the local token
 usage (with the last 7 days per model and a per-backend comparison), each
 backend account's 5-hour and weekly remaining quota, and which backend to prefer
-given what is left. When an autonomous loop reaches the plan usage
+given what is left. Those usage figures also count separately opened local CLI
+sessions and subagents, so do not add them to the bot's own ledger, which
+overlaps; tokens include caches, and costs are API-rate estimates, not
+subscription charges. When an autonomous loop reaches the plan usage
 limit, it saves the interrupted round, releases its slot, and resumes at the
 scheduled time. It can resume after a bot restart when the platform can recover
 the original message; otherwise use `/dorossi session continue`. `/dorossi yield`
