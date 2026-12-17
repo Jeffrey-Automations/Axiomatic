@@ -162,25 +162,65 @@ def test_reply_flags_are_refused_off_the_native_platform(flags):
         assert error.value.code == 2
 
 
-def test_registration_preserves_mode_and_disables_existing_batch(monkeypatch):
-    monkeypatch.setattr(ia._platform_runtime, "enabled_platforms", lambda config: ["discord", "telegram"])
-    calls = []
-    xml = []
+_ARGS = ".//{http://schemas.microsoft.com/windows/2004/02/mit/task}Arguments"
+_ENABLED = "{http://schemas.microsoft.com/windows/2004/02/mit/task}Settings/" \
+           "{http://schemas.microsoft.com/windows/2004/02/mit/task}Enabled"
+
+
+def _record_registration(monkeypatch, platforms=("discord", "telegram")):
+    monkeypatch.setattr(ia._platform_runtime, "enabled_platforms", lambda config: list(platforms))
+    calls, registered = [], {}
+
     def scheduler(*args):
         calls.append(args)
         if args[0] == "/Create":
-            xml.append(Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16"))
-        return subprocess.CompletedProcess(args, 0, "TaskName: " + ia.BATCH_TASK[0] + "\nTaskName: " + ia.bot_task("telegram")[0], "")
+            xml = Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16")
+            registered[args[args.index("/TN") + 1]] = ElementTree.fromstring(xml)
+        return subprocess.CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(ia, "_schtasks", scheduler)
     monkeypatch.setattr(ia, "_current_user", lambda: "HOST\\USER")
-    assert ia.install(["bot"], presence_only=True) == 0
-    assert len(xml) == 1
-    arguments = ElementTree.fromstring(xml[0]).findtext(
-        ".//{http://schemas.microsoft.com/windows/2004/02/mit/task}Arguments")
-    assert arguments.endswith(" --presence-only")
-    assert ("/Change", "/TN", ia.BATCH_TASK[0], "/DISABLE") in calls
-    assert ("/Change", "/TN", ia.bot_task("telegram")[0], "/DISABLE") in calls
-    assert not any("/End" in call or "/Delete" in call for call in calls)
+    return calls, registered
+
+
+def test_registration_keeps_the_batch_able_to_generate(monkeypatch):
+    """`--presence-only` 只說明 discord 的 bot 是哪一種，不限制產圖：其他平台與批次照常註冊、
+    照常啟用，什麼都不停用。旗標只寫進 discord 那一筆——寫進批次的話，批次的啟動器不認得
+    這個參數，每次登入都會直接結束。"""
+    calls, registered = _record_registration(monkeypatch)
+    assert ia.install(["bot", "batch"], presence_only=True) == 0
+    native, other, batch = ia.bot_task("discord")[0], ia.bot_task("telegram")[0], ia.BATCH_TASK[0]
+    assert set(registered) == {native, other, batch}
+    assert registered[native].findtext(_ARGS).endswith(" --presence-only")
+    assert "--presence-only" not in registered[other].findtext(_ARGS)
+    assert "--presence-only" not in registered[batch].findtext(_ARGS)
+    assert registered[batch].findtext(_ENABLED) == "true"
+    assert not any(flag in call for call in calls
+                   for flag in ("/Change", "/Disable", "/DISABLE", "/End", "/Delete"))
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["--install", "--presence-only"], ["bot", "batch"]),
+    (["--install", "--presence-only", "--bot-only"], ["bot"]),
+])
+def test_presence_registration_scope_follows_the_scope_flags(monkeypatch, argv, expected):
+    seen = []
+    monkeypatch.setattr(ia, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(ia, "install", lambda which, **kwargs: seen.append(
+        (which, kwargs["presence_only"])) or 0)
+    assert ia.main(argv) == 0
+    assert seen == [(expected, True)]
+
+
+def test_presence_registration_without_the_bot_is_refused(monkeypatch):
+    monkeypatch.setattr(ia, "_schtasks", Mock(side_effect=AssertionError("registered")))
+    with pytest.raises(ValueError):
+        ia.install(["batch"], presence_only=True)
+
+
+def test_presence_registration_needs_the_discord_platform(monkeypatch):
+    calls, registered = _record_registration(monkeypatch, platforms=("telegram",))
+    assert ia.install(["bot", "batch"], presence_only=True) == 1
+    assert calls == [] and registered == {}
 
 
 def test_reply_flags_only_reach_the_native_bot_task(monkeypatch):
@@ -210,14 +250,6 @@ def test_reply_flags_need_the_native_platform_enabled(monkeypatch):
     assert ia.install(["bot"], reply_flags=("--no-chat",)) == 1
 
 
-@pytest.mark.parametrize("query_rc,change_rc,expected", [(1, 0, 1), (0, 1, 1), (0, 0, 0)])
-def test_disable_does_not_hide_failures(monkeypatch, query_rc, change_rc, expected):
-    monkeypatch.setattr(ia, "_schtasks", lambda *args: subprocess.CompletedProcess(
-        args, query_rc if args[0] == "/Query" else change_rc,
-        "TaskName: " + ia.BATCH_TASK[0], ""))
-    assert ia._disable_other_autostart() == expected
-
-
 @pytest.mark.parametrize("args", [
     ["--status", "--presence-only"], ["--remove", "--presence-only"],
     ["--install", "--batch-only", "--presence-only"],
@@ -230,16 +262,24 @@ def test_registration_rejects_incompatible_mode(args):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("scope, expected", [
+    ([], [ia.bot_task("discord")[0], ia.BATCH_TASK[0]]),
+    (["--bot-only"], [ia.bot_task("discord")[0]]),
+])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_wake_presence_mode_checks_registration_before_start(monkeypatch, enabled):
+def test_wake_presence_mode_checks_registration_before_start(monkeypatch, enabled, scope, expected):
+    """註冊核對照舊在叫醒之前；範圍照 `--bot-only`／`--batch-only`，預設連批次一起叫醒。"""
     xml = ia._task_xml("start_discord_bot.py", "HOST\\USER", ["--platform", "discord"] + (["--presence-only"] if enabled else []))
     monkeypatch.setattr(wa, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(wa, "_schtasks", lambda *args: subprocess.CompletedProcess(
         args, 0, xml, ""))
+    monkeypatch.setattr(ia, "registered_tasks",
+                        lambda: [ia.bot_task("discord")[0], ia.BATCH_TASK[0]])
+    monkeypatch.setattr(wa, "_require_compatible_profile", lambda **_kwargs: None)
     wake = Mock(return_value=0)
     monkeypatch.setattr(wa, "wake", wake)
-    assert wa.main(["--presence-only"]) == (0 if enabled else 1)
-    assert wake.call_args_list == ([((ia.bot_task("discord")[0],),)] if enabled else [])
+    assert wa.main(["--presence-only", *scope]) == (0 if enabled else 1)
+    assert wake.call_args_list == ([((name,),) for name in expected] if enabled else [])
 
 
 @pytest.mark.parametrize("module", [b, launcher])

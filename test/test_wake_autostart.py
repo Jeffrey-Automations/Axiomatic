@@ -121,6 +121,54 @@ def test_a_refused_run_is_a_failure_not_a_success(capsys):
     assert "access denied" in capsys.readouterr().err
 
 
+def _task_xml(enabled: str) -> str:
+    return ('<?xml version="1.0" encoding="UTF-16"?>'
+            '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            '<Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>'
+            f'<Settings><Enabled>{enabled}</Enabled></Settings></Task>')
+
+
+class _DisabledScheduler(_Scheduler):
+    """`/Run` 被拒，`/Query /XML` 回一份 `Settings/Enabled` 為指定值的工作。"""
+
+    def __init__(self, enabled: str):
+        super().__init__(accept=False)
+        self.enabled = enabled
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess:
+        if args[0] == "/Query" and "/XML" in args:
+            self.calls.append(args)
+            return subprocess.CompletedProcess(["schtasks", *args], 0,
+                                               stdout=_task_xml(self.enabled), stderr="")
+        return super().__call__(*args)
+
+
+@pytest.mark.parametrize("task", [BOT_TASK, ia.bot_task("telegram")[0], BATCH_TASK])
+def test_a_disabled_task_says_how_to_restore_it(capsys, task):
+    """舊版 `--presence-only` 停用了 discord 以外的工作，叫醒只看到「已被停用」、不知道為什麼。
+    新版不再停用，但已經停用的工作不會自己恢復，所以提示照舊點名它。"""
+    scheduler = _DisabledScheduler("false")
+    clock = _Clock()
+    assert wa.wake(task, run=scheduler, running=_Launchers([]),
+                   sleep=clock.sleep, clock=clock.clock) == 1
+    err = capsys.readouterr().err
+    assert "已停用" in err and "install_autostart.py --install" in err and "--presence-only" in err
+    assert ("--batch-only" if task == BATCH_TASK else "--bot-only") in err
+
+
+def test_a_refusal_for_another_reason_does_not_blame_the_disabled_flag(capsys):
+    """觸發器的 `Enabled=true` 不能被誤讀成工作本身；工作沒停用就不提停用。"""
+    scheduler = _DisabledScheduler("true")
+    assert _wake(scheduler, _Launchers([])) == 1
+    assert "已停用" not in capsys.readouterr().err
+
+
+def test_the_disabled_check_is_only_asked_after_a_refusal():
+    scheduler = _Scheduler()
+    assert _wake(scheduler, _Launchers([], [5])) == 0
+    assert not any("/XML" in call for call in scheduler.calls), "叫醒成功的路不多一次排程器呼叫"
+
+
 def test_it_waits_until_the_launcher_shows_up(capsys):
     scheduler = _Scheduler()
     launchers = _Launchers([], [], [], [987])
@@ -293,7 +341,7 @@ def test_list_profiles_never_touches_scheduler(profile_config, monkeypatch, caps
 
 @pytest.mark.parametrize("scope, expected", [
     ([], _REGISTERED), (["--bot-only"], _REGISTERED[:2]),
-    (["--batch-only"], _REGISTERED[2:]), (["--presence-only"], [BOT_TASK]),
+    (["--batch-only"], _REGISTERED[2:]),
 ])
 def test_profile_is_handed_to_exactly_the_woken_tasks(profile_config, monkeypatch, scope, expected):
     """`--profile` **不改** `generation_config.json`，只替這次叫醒的每一筆工作的監督者各寫
@@ -487,7 +535,52 @@ def test_noninteractive_default_cannot_split_profiles(profile_config, monkeypatc
     assert not seen
 
 
-@pytest.mark.parametrize("argv", [["--presence-only"], ["--profile", "v4_5"], ["--list-profiles"]])
+def test_presence_wake_hands_the_profile_to_the_others_only(profile_config, monkeypatch):
+    """`--presence-only` 也要能產圖。discord 的 bot 照樣叫醒，但它不產圖，生成設定只交給其他
+    平台與批次；它那一份不留選擇檔（之後真的換回完整 bot 時不會撿到）。"""
+    sup.write_generation_selection("bot", "v4_5", platform="discord")   # 先前留下來的
+    monkeypatch.setattr(wa, "_schtasks", _Scheduler())
+    monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--presence-only", "--profile", "v4_5"]) == 0
+    assert list(seen) == _REGISTERED
+    assert seen[BOT_TASK] is None
+    assert all(seen[name]["profile"] == "v4_5" for name in _REGISTERED[1:])
+
+
+def test_presence_wake_offers_the_menu_for_the_others(profile_config, monkeypatch):
+    asked = _terminal(monkeypatch, "2")
+    monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--presence-only"]) == 0
+    assert len(asked.prompts) == 1
+    assert seen[BOT_TASK] is None and seen[BATCH_TASK]["profile"] == "v4_5"
+
+
+def test_a_profile_for_the_presence_bot_alone_is_refused(profile_config, monkeypatch, capsys):
+    monkeypatch.setattr(ia, "registered_tasks", lambda: [BOT_TASK, BATCH_TASK])
+    monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
+    monkeypatch.setattr(wa, "wake", lambda *_a: pytest.fail("nothing generates; must not wake"))
+    assert wa.main(["--presence-only", "--bot-only", "--profile", "v4_5"]) == 1
+    assert "--profile" in capsys.readouterr().err
+    assert _selection(BOT_TASK) is None
+
+
+def test_no_menu_when_only_the_presence_bot_wakes(profile_config, monkeypatch):
+    _terminal(monkeypatch)                                   # 一問就 fail
+    monkeypatch.setattr(ia, "registered_tasks", lambda: [BOT_TASK, BATCH_TASK])
+    monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--presence-only", "--bot-only"]) == 0
+    assert list(seen) == [BOT_TASK]
+
+
+def test_presence_cannot_be_combined_with_batch_only():
+    with pytest.raises(SystemExit):
+        wa.main(["--presence-only", "--batch-only"])
+
+
+@pytest.mark.parametrize("argv", [["--profile", "v4_5"], ["--list-profiles"]])
 def test_no_menu_when_the_choice_is_already_made_or_moot(profile_config, monkeypatch, argv):
     _terminal(monkeypatch)                                   # 一問就 fail
     monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
@@ -651,6 +744,32 @@ def test_process_scan_matches_this_checkout_only(tmp_path, monkeypatch, relative
     monkeypatch.setattr(wa, "_PROFILE_PROCESS_PATHS", (target,))
     monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([own, other]))
     assert wa._profile_processes() == ([own.info["pid"]], True)
+
+
+@pytest.mark.parametrize("script", ["start_platforms.py", "start_discord_bot.py", "discord_bot.py"])
+def test_a_presence_only_bot_never_blocks_a_profile(tmp_path, monkeypatch, script):
+    """只偵測狀態的 bot 不受理 `/run`、不產圖，它用哪一套不重要。完整的 bot 照樣擋——
+    這一格同時釘住旗標是判準，不是腳本名。"""
+    import psutil
+    target = tmp_path / script
+    presence = _ProfileProcess(os.getpid() + 100, ["python.exe", str(target), "--presence-only"],
+                               tmp_path)
+    full = _ProfileProcess(os.getpid() + 200, ["python.exe", str(target)], tmp_path)
+    monkeypatch.setattr(wa, "_PROFILE_PROCESS_PATHS", (target,))
+    monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([presence, full]))
+    assert wa._profile_processes() == ([full.info["pid"]], True)
+    monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([presence]))
+    assert wa._profile_processes() == ([], True)
+
+
+def test_the_presence_flag_on_a_batch_process_does_not_exempt_it(tmp_path, monkeypatch):
+    import psutil
+    target = tmp_path / "start_webrunner.py"
+    proc = _ProfileProcess(os.getpid() + 100, ["python.exe", str(target), "--presence-only"],
+                           tmp_path)
+    monkeypatch.setattr(wa, "_PROFILE_PROCESS_PATHS", (target,))
+    monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([proc]))
+    assert wa._profile_processes() == ([proc.info["pid"]], True)
 
 
 def test_inaccessible_python_process_makes_scan_unknown(monkeypatch):
@@ -968,3 +1087,269 @@ def test_the_bot_lineage_stops_at_a_parent_born_after_its_child(monkeypatch):
     """Windows 的 ppid 在父行程結束後不清，那個號碼可能已經是別的行程：不收。"""
     _chain(monkeypatch, supervisor_born=30.0)
     assert wa._bot_process_lineage(_BOT_PID) == {_BOT_PID, _BOT_STUB}
+
+
+# ---- --stop：結束本專案目前所有的行程 ------------------------------------------------
+
+class _StopScan:
+    """`scan()` 的替身：依序回傳排好的 `(目標, 掃描完整嗎)`，用完之後一直回最後一個。"""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def __call__(self):
+        if len(self.answers) > 1:
+            return self.answers.pop(0)
+        return self.answers[0]
+
+
+class _Killer:
+    def __init__(self, gone=()):
+        self.calls: list[tuple[int, str, bool]] = []
+        self.gone = set(gone)
+
+    def __call__(self, pid, script, *, tree):
+        self.calls.append((pid, script, tree))
+        return pid not in self.gone
+
+
+_EVERYTHING = [(5002, "discord_bot.py"), (5003, "webrunner_je_only.py"),
+               (5001, "start_discord_bot.py"), (5004, "start_webrunner.py")]
+
+
+def _stop(scan, *, killer=None, scheduler=None, ancestors=frozenset(), which=("bot", "batch"),
+          tasks=tuple(_REGISTERED)):
+    clock = _Clock()
+    killer = killer or _Killer()
+    scheduler = scheduler or _Scheduler()
+    rc = wa.stop(list(which), list(tasks), run=scheduler, scan=scan, kill=killer,
+                 ancestors=set(ancestors), sleep=clock.sleep, clock=clock.clock)
+    return rc, killer, scheduler, clock
+
+
+def test_stop_kills_supervisors_first_and_takes_their_trees(capsys):
+    """先結束子行程的話，監督者會照退避再生一個新的——所以監督者一定排在前面。"""
+    rc, killer, scheduler, _clock = _stop(_StopScan((_EVERYTHING, True), ([], True)))
+    assert rc == 0
+    assert [pid for pid, _s, _t in killer.calls[:2]] == [5001, 5004]
+    assert {pid for pid, _s, _t in killer.calls} == {5001, 5002, 5003, 5004}
+    assert all(tree for _p, _s, tree in killer.calls), "瀏覽器、後端 CLI 這些子孫要一起帶走"
+    assert [call[:3] for call in scheduler.calls] == [
+        ("/End", "/TN", name) for name in _REGISTERED]
+    assert "都已結束" in capsys.readouterr().out
+
+
+def test_stop_ends_the_tasks_before_killing_anything():
+    """排程器記成「使用者終止」才不會照 RestartOnFailure 一分鐘後再拉起來。"""
+    order = []
+    scheduler = _Scheduler()
+
+    def run(*args):
+        order.append("end")
+        return scheduler(*args)
+
+    def kill(pid, script, *, tree):
+        order.append("kill")
+        return True
+
+    wa.stop(["bot", "batch"], list(_REGISTERED), run=run,
+            scan=_StopScan((_EVERYTHING, True), ([], True)), kill=kill, ancestors=set(),
+            sleep=lambda _s: None, clock=lambda: 0.0)
+    assert order == ["end"] * len(_REGISTERED) + ["kill"] * 4
+
+
+def test_stop_with_nothing_running_succeeds_and_says_so(capsys):
+    rc, killer, _sched, _clock = _stop(_StopScan(([], True)))
+    assert rc == 0 and killer.calls == []
+    assert "沒有行程在執行" in capsys.readouterr().out
+
+
+def test_stop_waits_for_the_processes_to_actually_disappear():
+    rc, _killer, _sched, clock = _stop(_StopScan(
+        (_EVERYTHING, True), (_EVERYTHING[:1], True), (_EVERYTHING[:1], True), ([], True)))
+    assert rc == 0
+    assert clock.sleeps == 2
+
+
+def test_a_process_that_will_not_die_is_a_failure_not_a_success(capsys):
+    rc, _killer, _sched, clock = _stop(_StopScan((_EVERYTHING, True), (_EVERYTHING[:1], True)))
+    assert rc == 1
+    assert clock.now >= wa.STOP_TIMEOUT_SEC
+    assert "discord_bot.py（pid 5002）" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answers", [
+    [([], False)],                                  # 一開始就掃不完整
+    [(_EVERYTHING, True), ([], False)],             # 收尾那一次掃不完整
+])
+def test_an_incomplete_scan_is_never_reported_as_all_stopped(capsys, answers):
+    rc, *_rest = _stop(_StopScan(*answers))
+    assert rc == 1
+    assert "沒有掃完整" in capsys.readouterr().err
+
+
+def test_stop_clears_the_one_shot_profile_choice():
+    """停下來就是回到預設，跟 `/stop`、`/launcher stop` 一樣。"""
+    for name in (BOT_TASK, BATCH_TASK):
+        key, platform = wa.selection_target(name)
+        sup.write_generation_selection(key, "v4_5", platform=platform)
+        _record_carryover(name, "v4_5")
+    _stop(_StopScan(([], True)), which=("batch",), tasks=(BATCH_TASK,))
+    assert _selection(BATCH_TASK) is None and _carryover(BATCH_TASK) is None
+    assert _selection(BOT_TASK) is not None and _carryover(BOT_TASK) is not None, "沒停的那一支不動"
+    wa._discard_selections([BOT_TASK])
+
+
+def test_stop_called_from_inside_the_bot_ends_its_own_ancestors_last_without_tree(capsys):
+    """bot 的主機指令執行 `--stop` 時，bot 與它的監督者是這支腳本的祖先：`/T` 會把這支腳本
+    自己一起砍掉，收尾就做不完。所以祖先排最後、不帶 `/T`，bot 那一側工作的 `/End` 也延到最後。"""
+    events = []
+    scheduler = _Scheduler()
+
+    def run(*args):
+        events.append(("end", args[2]))
+        return scheduler(*args)
+
+    def kill(pid, script, *, tree):
+        events.append(("kill", pid, tree))
+        return True
+
+    rc = wa.stop(["bot", "batch"], list(_REGISTERED), run=run,
+                 scan=_StopScan((_EVERYTHING, True), ([], True)), kill=kill,
+                 ancestors={5001, 5002}, sleep=lambda _s: None, clock=lambda: 0.0)
+    assert rc == 0
+    assert events == [
+        ("end", BATCH_TASK),
+        ("kill", 5004, True), ("kill", 5003, True),
+        ("end", _REGISTERED[0]), ("end", _REGISTERED[1]),
+        ("kill", 5001, False), ("kill", 5002, False),
+    ]
+    assert "最後結束執行這支腳本的行程" in capsys.readouterr().out
+
+
+def test_an_ancestor_that_is_still_running_does_not_count_as_a_survivor():
+    rc, *_rest = _stop(_StopScan((_EVERYTHING, True), ([(5002, "discord_bot.py")], True)),
+                       ancestors={5002})
+    assert rc == 0
+
+
+@pytest.mark.parametrize("argv, which, tasks", [
+    (["--stop"], ["bot", "batch"], _REGISTERED),
+    (["--stop", "--bot-only"], ["bot"], _REGISTERED[:2]),
+    (["--stop", "--presence-only"], ["bot", "batch"], _REGISTERED),
+    (["--stop", "--presence-only", "--bot-only"], ["bot"], _REGISTERED[:2]),
+    (["--stop", "--batch-only"], ["batch"], _REGISTERED[2:]),
+])
+def test_stop_honours_the_scope_and_never_wakes_anything(monkeypatch, argv, which, tasks):
+    stopped = []
+    monkeypatch.setattr(ia, "registered_tasks", lambda: list(_REGISTERED))
+    monkeypatch.setattr(wa, "stop", lambda w, t: stopped.append((w, t)) or 0)
+    monkeypatch.setattr(wa, "wake", lambda *_a: pytest.fail("--stop must not wake"))
+    monkeypatch.setattr(wa, "_schtasks", lambda *_a: pytest.fail("presence check is for waking"))
+    monkeypatch.setattr(wa, "_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *_a: pytest.fail("--stop must not ask"))
+    assert wa.main(argv) == 0
+    assert stopped == [(which, list(tasks))]
+
+
+def test_stop_runs_even_with_nothing_registered(monkeypatch):
+    """停的是行程，不是排程器裡的工作：直接啟動、沒註冊過的那一套也要停得掉。"""
+    stopped = []
+    monkeypatch.setattr(ia, "registered_tasks", lambda: [])
+    monkeypatch.setattr(wa, "stop", lambda w, t: stopped.append((w, t)) or 0)
+    assert wa.main(["--stop"]) == 0
+    assert stopped == [(["bot", "batch"], [])]
+
+
+@pytest.mark.parametrize("other", [["--profile", "v4_5"], ["--list-profiles"]])
+def test_stop_cannot_be_combined_with_a_profile_choice(other):
+    with pytest.raises(SystemExit):
+        wa.main(["--stop", *other])
+
+
+def test_the_stop_scope_only_picks_its_own_side(tmp_path, monkeypatch):
+    import psutil
+    procs = [_ProfileProcess(os.getpid() + 100 + n, tmp_path / name, tmp_path)
+             for n, name in enumerate(("start_platforms.py", "start_discord_bot.py",
+                                       "discord_bot.py", "start_webrunner.py",
+                                       "webrunner_je_only.py", "run_batch.py",
+                                       "wake_autostart.py"))]
+    monkeypatch.setattr(wa, "_PROFILE_PROCESS_PATHS", tuple(proc.script for proc in procs))
+    monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter(procs))
+    base = os.getpid() + 100
+    assert wa._processes_to_stop(["bot"]) == ([
+        (base, "start_platforms.py"), (base + 1, "start_discord_bot.py"),
+        (base + 2, "discord_bot.py")], True)
+    assert wa._processes_to_stop(["batch"]) == ([
+        (base + 3, "start_webrunner.py"), (base + 4, "webrunner_je_only.py"),
+        (base + 5, "run_batch.py")], True)
+    assert all(script != "wake_autostart.py"
+               for _pid, script in wa._processes_to_stop(["bot", "batch"])[0]), \
+        "另一個叫醒程序不是要停的東西"
+
+
+def test_an_unidentifiable_python_process_does_not_make_the_stop_scan_incomplete(monkeypatch):
+    """跟預設叫醒同一套寬鬆掃描：讀不到命令列的 Python 不是本專案的（不同帳號或提權的）。"""
+    import psutil
+    proc = _ProfileProcess(os.getpid() + 100, psutil.AccessDenied(123), Path.cwd())
+    monkeypatch.setattr(psutil, "process_iter", lambda **_k: iter([proc]))
+    assert wa._processes_to_stop(["bot", "batch"]) == ([], True)
+
+
+@pytest.mark.parametrize("still_ours, tree, expected", [
+    (False, True, None),                                   # PID 已被重用：不動手
+    (True, True, ["taskkill", "/F", "/T", "/PID", "77"]),
+    (True, False, ["taskkill", "/F", "/PID", "77"]),
+])
+def test_kill_rechecks_the_pid_before_using_taskkill(monkeypatch, still_ours, tree, expected):
+    ran = []
+    monkeypatch.setattr(wa, "_still_runs_script", lambda pid, script: still_ours)
+    monkeypatch.setattr(wa, "_run_taskkill", lambda args: ran.append(args) or True)
+    assert wa._kill(77, "discord_bot.py", tree=tree) is still_ours
+    assert ran == ([expected] if expected else [])
+
+
+def test_every_project_process_has_a_stop_side_and_nothing_else_does():
+    """`--stop` 只殺 `_STOP_SCRIPTS` 列的腳本，掃描只認 `_PROFILE_PROCESS_PATHS`。新增一種本專案行程
+    卻只改其中一份的話，`--stop` 會漏掉它而照樣回報「都已結束」——兩個方向都對帳。"""
+    scanned = {path.name for path in wa._PROFILE_PROCESS_PATHS} - {"wake_autostart.py"}
+    stoppable = [name for names in wa._STOP_SCRIPTS.values() for name in names]
+    assert len(scanned) >= 5, f"掃描清單只剩 {sorted(scanned)}——推導失效時這裡是空的比較"
+    assert sorted(stoppable) == sorted(scanned), "兩份清單對不上"
+    assert len(stoppable) == len(set(stoppable)), "同一支腳本不該同時屬於兩側"
+    assert wa._SUPERVISOR_SCRIPTS <= set(stoppable)
+
+
+# ---- 缺 psutil：直接點名直譯器 ---------------------------------------------------------
+
+@pytest.mark.parametrize("argv", [[], ["--batch-only"], ["--presence-only"], ["--stop"],
+                                  ["--profile", "v4_5"]])
+def test_a_missing_psutil_is_named_instead_of_blaming_running_processes(
+        profile_config, monkeypatch, capsys, argv):
+    """`py -3` 指到沒裝相依套件的直譯器時，什麼都沒在跑，訊息卻說「已有專案行程在使用其他設定」、
+    叫人先全部停止。缺 psutil 時要直接講是直譯器的問題，而且不叫醒、不結束任何工作。"""
+    monkeypatch.setattr(wa, "_psutil_available", lambda: False)
+    monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
+    monkeypatch.setattr(wa, "os", type("_Os", (), {"name": "nt"}))
+    monkeypatch.setattr(wa, "wake", lambda *_a: pytest.fail("must not wake without psutil"))
+    monkeypatch.setattr(wa, "stop", lambda *_a: pytest.fail("must not stop without psutil"))
+    assert wa.main(argv) == 1
+    err = capsys.readouterr().err
+    assert "psutil" in err and "pip install -r requirements.txt" in err
+    assert "已有專案行程" not in err
+    assert _no_selections()
+
+
+def test_the_presence_bot_alone_does_not_need_psutil(profile_config, monkeypatch):
+    """只叫醒只偵測狀態的 bot 不掃行程，所以缺 psutil 也照常叫醒。"""
+    monkeypatch.setattr(ia, "registered_tasks", lambda: [BOT_TASK, BATCH_TASK])
+    monkeypatch.setattr(wa, "_psutil_available", lambda: False)
+    monkeypatch.setattr(wa, "_registered_presence_only", lambda: True)
+    monkeypatch.setattr(wa, "os", type("_Os", (), {"name": "nt"}))
+    seen = _record_wakes(monkeypatch)
+    assert wa.main(["--presence-only", "--bot-only"]) == 0
+    assert list(seen) == [BOT_TASK]
+
+
+def test_psutil_availability_is_reported_truthfully():
+    assert wa._psutil_available() is True               # 這套測試跑在有 psutil 的直譯器上

@@ -146,10 +146,18 @@
    bot 已執行時只有發布確認得了、版本與覆寫值都是 NAME、識別值等於這次批次會算出的，而且掃到的
    行程都在那個 bot 的祖先鏈（含 `start_platforms.py`）裡時才放行。`--list-profiles`
    只讀取設定。在互動終端機（`_interactive()`：stdin 與 stdout 都是主控台）直接執行、沒帶
-   `--profile`、不是 `--presence-only` 時，`_ask_profile()` 先列出 profile 讓人選，結果交給
+   `--profile`、這次有要產圖的工作（不是只叫醒只偵測狀態的 bot）時，`_ask_profile()` 先列出 profile 讓人選，結果交給
    `_prepare_profile`，與 `--profile NAME` 同一條路；Enter ＝ 預設，EOF／Ctrl+C ＝ 取消、一筆都
    不叫醒。本專案已有行程在跑（或掃描不完整）時不問。非互動執行（排程器、bot 的主機指令、
    管線）絕不能停下來等輸入，否則叫醒會卡死在沒人回答的提示上。
+   `wake_autostart.py --stop` 是反方向：用與預設叫醒同一套寬鬆掃描（`_scan_project_processes`，
+   每個行程的判定由 `_identify_project_process` 以回傳值交代）找出這個工作樹 `_STOP_SCRIPTS`
+   範圍內的行程（bot 那一側含每個平台與 `start_platforms.py`），先清選擇檔與沿用紀錄、對已註冊
+   的工作 `schtasks /End`（排程器記成使用者終止，不觸發 `RestartOnFailure`），再
+   `taskkill /F /T`，監督者先；重新掃描直到行程消失，逾時或掃描不完整回 1。從 bot 的主機指令
+   執行時，自己的祖先留到最後、不帶 `/T`，它那一側的 `/End` 也延到最後。`--stop` 與要產圖的
+   叫醒在掃描前先確認 psutil（`_psutil_available`），缺的話直接點名直譯器、回 1，不報成
+   「已有專案行程在使用其他設定」。
 2. **單張產圖（`/gen image`）**：bot 以記憶體 FIFO 序列化請求 → 寫 `single_image_request.json`
    （單槽）→ 正在跑的批次帶內服務、既有單圖伺服器接手，或 bot 以
    `SINGLE_IMAGE_SERVER_FLAG` spawn 新的單圖伺服器 → 發 `single_image_done` 並刪除請求檔 →
@@ -261,7 +269,7 @@ Windows 子行程由 `_process_job.py` 的工作物件管理，先指派、再�
 
 ### Presence-only startup
 
-`--presence-only` is a process startup mode for Discord. The supervisor forwards it to every child restart. The bot reuses its presence initialization and probe loop, including local RPC, and blocks command and reaction entry points except the commands in `_PRESENCE_ONLY_COMMANDS` (today only `/3d`, which posts a 3D model link); before the presence start it trims the command tree to that set and syncs it through `_sync_slash_commands`, the same helper the full start uses. Ready and resumed events cannot restore batch or conversation jobs in this mode. Registration enables only the Discord task and disables the other existing application tasks without ending running processes. Wake validates the stored mode before requesting the Discord task. Full registration restores the configured tasks.
+`--presence-only` is a process startup mode for Discord. The supervisor forwards it to every child restart. The bot reuses its presence initialization and probe loop, including local RPC, and blocks command and reaction entry points except the commands in `_PRESENCE_ONLY_COMMANDS` (today only `/3d`, which posts a 3D model link); before the presence start it trims the command tree to that set and syncs it through `_sync_slash_commands`, the same helper the full start uses. Ready and resumed events cannot restore batch or conversation jobs in this mode. The flag describes the Discord bot only and does not limit generation: registration writes it into the Discord bot task alone and registers the other platforms and the batch as usual (scope follows `--bot-only` / `--batch-only`, and `install()` refuses it without the bot). Nothing is disabled any more. An older version disabled every other task, and a task disabled that way stays disabled until `--install` registers it again (`/F`, `Enabled=true` in the XML); `wake_autostart.py` points that out when `/Run` is refused (`_task_disabled` reads `Settings/Enabled` from the task XML, because the `/V` status column follows the system language). Wake validates the stored mode of the Discord task and then wakes the selected scope, everything by default. Generation profiles go only to the other woken tasks, and a running presence-only bot (`_is_presence_only_bot`: a bot-chain script whose command line carries the flag) never blocks a profile, since it accepts no `/run`. `--presence-only` with `--batch-only` is a parser error.
 
 In full mode, `--no-chat` and `--no-mention-replies` (Discord only, `_supervisor.add_bot_reply_arguments`) make this instance skip `/chat` interactions and native mentions respectively, for several hosts sharing one bot account. The command registration is shared by every instance of the account, so `/chat` stays registered and the switch only governs local dispatch (`_tree_check` refuses it before autocomplete, metrics and audit; the mention check sits in `on_message`, because other transports call `_handle_mention` directly for their own text). The supervisor forwards the flags to every child start; autostart registration writes them into the Discord bot task only.
 

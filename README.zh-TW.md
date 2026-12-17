@@ -290,7 +290,7 @@ py -3 start_discord_bot.py --platform discord --presence-only
 py -3 wake_autostart.py --presence-only
 ```
 
-使用 `--presence-only` 只執行本機狀態偵測、bot 活動更新與本機 RPC。指令（`/3d` 除外，它只貼 3D 模型網址）、批次監督、排程與其他平台服務均不啟動。此模式只支援 Discord。註冊時會停用其他既有 Axiomatic 登入工作，包含批次，不會停止正在執行的程式。叫醒指令要求工作已註冊為此模式。直接執行 `start_discord_bot.py` 時省略旗標即可完整執行；再次以 `--install` 註冊會恢復設定中的登入工作。叫醒工作一律沿用註冊模式。
+使用 `--presence-only` 讓 Discord 的 bot 只執行本機狀態偵測、bot 活動更新與本機 RPC。這個行程不受理指令（`/3d` 除外，它只貼 3D 模型網址），也不做批次監督與排程，自己不產圖。此旗標只支援 Discord，也只說明 Discord 的 bot，不限制批次產圖：註冊時只寫進 Discord 那一筆 bot 工作，其他平台與批次照常註冊、照常啟用，所以登入後批次照常產圖。叫醒時先確認 Discord 工作已註冊為此模式，再依 `--bot-only`／`--batch-only` 叫醒對應的工作，預設全部叫醒；生成版本（`--profile` 或選單）只交給其他被叫醒的工作。只要平台 bot、不要批次就加 `--bot-only`；`--presence-only` 不能搭配 `--batch-only`。舊版註冊此模式時會停用其他登入工作，被停用的工作要再次以 `--install` 註冊才會恢復，叫醒時碰到會直接說明。直接執行 `start_discord_bot.py` 時省略旗標即可完整執行。
 
 ### 多台主機共用同一個 bot 帳號
 
@@ -320,7 +320,7 @@ py -3 install_autostart.py --remove
 
 先把 `generation_config.example.json` 複製為 `generation_config.json`。`active_profile` 選擇預設的產圖版本，沒有另外指定的啟動（登入自動啟動、重新開機、直接執行啟動器）都用它。每個 profile 可指定 `model_candidates`、`settings`、四個 `todo` 檔案及其 `fallback` 檔案。`v5` 範例保留既有佇列，`v4_5` 使用獨立檔名。更改預設前先停止批次，修改後重啟所有啟用的平台行程、webrunner 與獨立看板。完整欄位及範例見[設定說明](docs/config.md)。
 
-也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 是預設），再用 `py -3 wake_autostart.py --profile v4_5` 讓**這一次**叫醒的平台 bot 與批次改用 v4_5。這個選擇不寫回 `active_profile`：叫醒起來的行程從頭到尾用 v4_5（含當機重生與 bot 用 `/run` 開始的批次），之後的登入、重新開機與不帶 `--profile` 的叫醒回到預設。指定前須停止所有平台的 bot、批次及其監督者。監督者本身在同一次開機、同一個登入工作階段裡當機、被工作排程器重新拉起來時也沿用 v4_5；監督者正常結束（Ctrl+C、佇列跑完）、`/stop`、`/launcher stop`、下一次叫醒、重新開機或重新登入之後回到預設。唯一的例外：bot 已在執行時，`--profile NAME --batch-only` 只要能確認監督批次的那個 bot 也用 NAME（同一套設定與模型清單；那個 bot 啟動時會發布自己用的版本），而且沒有其他本專案行程（含別的平台的 bot）在跑，就只叫醒批次，否則一律拒絕。
+也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 是預設），再用 `py -3 wake_autostart.py --profile v4_5` 讓**這一次**叫醒的平台 bot 與批次改用 v4_5。這個選擇不寫回 `active_profile`：叫醒起來的行程從頭到尾用 v4_5（含當機重生與 bot 用 `/run` 開始的批次），之後的登入、重新開機與不帶 `--profile` 的叫醒回到預設。指定前須停止所有平台的 bot、批次及其監督者。`py -3 wake_autostart.py --stop` 就是做這件事：先請工作排程器結束工作，再強制結束這個工作樹所有平台的 bot、批次及監督者（監督者先），不叫醒任何工作，並清掉一次性的版本選擇；加 `--bot-only` 或 `--batch-only` 只停一側。監督者本身在同一次開機、同一個登入工作階段裡當機、被工作排程器重新拉起來時也沿用 v4_5；監督者正常結束（Ctrl+C、佇列跑完）、`/stop`、`/launcher stop`、下一次叫醒、重新開機或重新登入之後回到預設。唯一的例外：bot 已在執行時，`--profile NAME --batch-only` 只要能確認監督批次的那個 bot 也用 NAME（同一套設定與模型清單；那個 bot 啟動時會發布自己用的版本），而且沒有其他本專案行程（含別的平台的 bot）在跑，就只叫醒批次，否則一律拒絕。
 
 在專案根目錄執行以下指令。指定非預設版本前先停止 bot、批次及監督者；第二行只叫醒平台 bot，之後用 `/run` 或 `/launcher start` 開始產圖，批次沿用 bot 的版本和模型清單。在終端機執行時若沒有指定 `--profile`，可從選單挑選版本，直接按 Enter 用預設。排程器、管線等非互動執行不詢問。已有專案行程在執行時，腳本會跳過選單，而且只有確認那些行程也使用目前的預設版本，才會繼續叫醒預設版本。
 

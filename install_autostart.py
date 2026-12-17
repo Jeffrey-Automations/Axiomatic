@@ -34,6 +34,14 @@
     py -3 install_autostart.py --status      # 看目前註冊了什麼
     py -3 install_autostart.py --remove      # 移除
     py -3 install_autostart.py --install --bot-only
+    py -3 install_autostart.py --install --presence-only   # discord 只偵測狀態，其餘照常
+
+**`--presence-only` 只說明 discord 平台的 bot 是哪一種，不限制產圖。** 旗標只寫進
+`\\Axiomatic\\Bot-discord` 那一筆；註冊範圍跟沒帶它時一樣由 `--bot-only`／`--batch-only`
+決定，其他平台與批次照常註冊、照常啟用，所以登入後批次照常產圖。只要 bot、不要批次就加
+`--bot-only`。舊版會停用 discord 以外的自動啟動工作；那一步拿掉了，不要加回來——被停用的
+工作不會自己恢復，叫醒時只會看到「已被停用」，而重新註冊（`/F`、XML 裡 `Enabled=true`）
+本身就會把它們恢復。
 """
 from __future__ import annotations
 
@@ -229,21 +237,23 @@ def install(which: list[str], *, presence_only: bool = False,
     """`reply_flags` (`--no-chat` / `--no-mention-replies`) go onto the native
     platform's bot task only: they switch off that platform's `/chat` and
     mention replies, and the other platforms' bots would refuse them."""
-    if presence_only and which != ["bot"]:
-        raise ValueError("只偵測狀態模式只能註冊 bot")
+    if presence_only and "bot" not in which:
+        raise ValueError("只偵測狀態模式說明的是 bot，註冊範圍必須包含 bot")
     user = _current_user()
     if not user:
         print("找不到目前的使用者名稱（USERNAME 沒設定）；無法註冊。",
               file=sys.stderr)
         return 1
+    tasks = planned_tasks(which)
     if presence_only:
-        if "discord" not in _platform_runtime.enabled_platforms(load_bot_config()):
+        # 旗標只寫進 discord 那一筆：其他平台的 bot 不認得它，批次的啟動器也不認得——
+        # 寫進批次的話，批次每次登入都會因為參數錯誤而直接結束。
+        native = bot_task("discord")[0]
+        if native not in {name for name, _script, _extra in tasks}:
             print("請先啟用 discord 平台並設定憑證。", file=sys.stderr)
             return 1
-        task_name, script, extra = bot_task("discord")
-        tasks = [(task_name, script, extra + ["--presence-only"])]
-    else:
-        tasks = planned_tasks(which)
+        tasks = [(name, script, extra + ["--presence-only"] if name == native else extra)
+                 for name, script, extra in tasks]
     if reply_flags:
         native = bot_task("discord")[0]
         if native not in {name for name, _script, _extra in tasks}:
@@ -285,26 +295,6 @@ def install(which: list[str], *, presence_only: bool = False,
             print(f"註冊 {task_name} 失敗：{done.stdout.strip()} "
                   f"{done.stderr.strip()}", file=sys.stderr)
             rc = 1
-    if presence_only and rc == 0:
-        rc = _disable_other_autostart()
-    return rc
-
-def _disable_other_autostart() -> int:
-    result = _schtasks("/Query", "/FO", "LIST")
-    if result.returncode != 0:
-        print("無法確認既有排程，僅狀態模式註冊未完成。", file=sys.stderr)
-        return 1
-    prefix = TASK_FOLDER + "\\"
-    keep = bot_task("discord")[0]
-    names = {line.partition(":")[2].strip() for line in result.stdout.splitlines()}
-    rc = 0
-    for task_name in sorted(name for name in names if name.startswith(prefix) and name != keep):
-        done = _schtasks("/Change", "/TN", task_name, "/DISABLE")
-        if done.returncode:
-            print(f"停用排程失敗：{task_name}", file=sys.stderr)
-            rc = 1
-        else:
-            print(f"已停用自動啟動：{task_name}；目前執行中的程式不受影響。")
     return rc
 
 
@@ -490,7 +480,8 @@ def main(argv: list[str] | None = None) -> int:
     scope.add_argument("--bot-only", action="store_true")
     scope.add_argument("--batch-only", action="store_true")
     parser.add_argument("--presence-only", action="store_true",
-                        help="只註冊狀態偵測與更新，停用其餘自動啟動工作")
+                        help="discord 平台的 bot 只偵測與更新狀態；其他平台與批次照常註冊"
+                             "（配 --bot-only 就不註冊批次）")
     add_bot_reply_arguments(parser)
     args = parser.parse_args(argv or [])
     if args.presence_only and (not args.install or args.batch_only):
@@ -503,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
         print("這支腳本只支援 Windows 工作排程器。", file=sys.stderr)
         return 1
 
-    which = (["bot"] if args.bot_only or args.presence_only
+    which = (["bot"] if args.bot_only
              else ["batch"] if args.batch_only
              else ["bot", "batch"])
     if args.install:

@@ -290,7 +290,7 @@ py -3 start_discord_bot.py --platform discord --presence-only
 py -3 wake_autostart.py --presence-only
 ```
 
-使用 `--presence-only` 仅运行本机状态检测、bot 活动更新与本机 RPC。命令（`/3d` 除外，它只贴 3D 模型网址）、批次监督、计划任务及其他平台服务均不启动。此模式仅支持 Discord。注册时会禁用其他已有 Axiomatic 登录任务，包括批次，不会停止正在运行的程序。唤醒命令要求任务已经注册为此模式。直接运行 `start_discord_bot.py` 时省略标志即可完整运行；再次使用 `--install` 注册会恢复配置中的登录任务。唤醒任务始终使用注册模式。
+使用 `--presence-only` 让 Discord 的 bot 仅运行本机状态检测、bot 活动更新与本机 RPC。该进程不接受命令（`/3d` 除外，它只贴 3D 模型网址），也不做批次监督与计划任务，自身不生成图片。此标志仅支持 Discord，也只说明 Discord 的 bot，不限制批次生成图片：注册时只写入 Discord 那一个 bot 任务，其他平台与批次照常注册、照常启用，因此登录后批次照常生成图片。唤醒时先确认 Discord 任务已注册为此模式，再按 `--bot-only`／`--batch-only` 唤醒对应的任务，默认全部唤醒；生成版本（`--profile` 或菜单）只交给其他被唤醒的任务。只要平台 bot、不要批次就加 `--bot-only`；`--presence-only` 不能与 `--batch-only` 同时使用。旧版注册此模式时会禁用其他登录任务，被禁用的任务需要再次使用 `--install` 注册才会恢复，唤醒时遇到会直接说明。直接运行 `start_discord_bot.py` 时省略标志即可完整运行。
 
 ### 多台主机共用同一个 bot 账号
 
@@ -320,7 +320,7 @@ py -3 install_autostart.py --remove
 
 先把 `generation_config.example.json` 复制为 `generation_config.json`。`active_profile` 选择默认的出图版本，没有另行指定的启动（登录自动启动、重新开机、直接运行启动器）都使用它。每个 profile 可指定 `model_candidates`、`settings`、四个 `todo` 文件及其 `fallback` 文件。`v5` 示例保留现有队列，`v4_5` 使用独立文件名。更改默认前先停止批处理，修改后重启所有启用的平台进程、webrunner 和独立仪表板。完整字段及示例见[配置说明](docs/config.md)。
 
-也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 为默认），再用 `py -3 wake_autostart.py --profile v4_5` 让**这一次**唤醒的平台 bot 与批次改用 v4_5。该选择不会写回 `active_profile`：唤醒的进程从头到尾使用 v4_5（包括崩溃后重启以及 bot 通过 `/run` 开始的批次），之后的登录、重新开机与不带 `--profile` 的唤醒恢复默认。指定前须停止所有平台的 bot、批次及其监控进程。监控进程本身在同一次开机、同一个登录会话里崩溃、被任务计划程序重新拉起时也沿用 v4_5；监控进程正常结束（Ctrl+C、队列跑完）、`/stop`、`/launcher stop`、下一次唤醒、重新开机或重新登录之后恢复默认。唯一的例外：bot 已在运行时，`--profile NAME --batch-only` 只要能确认监督批次的那个 bot 也用 NAME（同一套配置与模型列表；那个 bot 启动时会发布自己用的版本），而且没有其他本项目进程（含其他平台的 bot）在运行，就只唤醒批次，否则一律拒绝。
+也可用 `py -3 wake_autostart.py --list-profiles` 列出版本（`*` 为默认），再用 `py -3 wake_autostart.py --profile v4_5` 让**这一次**唤醒的平台 bot 与批次改用 v4_5。该选择不会写回 `active_profile`：唤醒的进程从头到尾使用 v4_5（包括崩溃后重启以及 bot 通过 `/run` 开始的批次），之后的登录、重新开机与不带 `--profile` 的唤醒恢复默认。指定前须停止所有平台的 bot、批次及其监控进程。`py -3 wake_autostart.py --stop` 就是做这件事：先请任务计划程序结束任务，再强制结束这个工作树所有平台的 bot、批次及监控进程（监控进程优先），不唤醒任何任务，并清除一次性的版本选择；加 `--bot-only` 或 `--batch-only` 只停止一侧。监控进程本身在同一次开机、同一个登录会话里崩溃、被任务计划程序重新拉起时也沿用 v4_5；监控进程正常结束（Ctrl+C、队列跑完）、`/stop`、`/launcher stop`、下一次唤醒、重新开机或重新登录之后恢复默认。唯一的例外：bot 已在运行时，`--profile NAME --batch-only` 只要能确认监督批次的那个 bot 也用 NAME（同一套配置与模型列表；那个 bot 启动时会发布自己用的版本），而且没有其他本项目进程（含其他平台的 bot）在运行，就只唤醒批次，否则一律拒绝。
 
 在项目根目录运行以下命令。指定非默认版本前先停止 bot、批次及监控进程；第二行只唤醒平台 bot，之后使用 `/run` 或 `/launcher start` 开始生成图片，批次沿用 bot 的版本和模型列表。在终端运行且未指定 `--profile` 时，可从菜单选择版本，直接按 Enter 使用默认。任务计划程序、管道等非交互运行不会询问。已有项目进程在运行时，脚本会跳过菜单，并且只有确认这些进程也使用当前的默认版本，才会继续唤醒默认版本。
 

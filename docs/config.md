@@ -62,7 +62,8 @@ bot 監督者各一份 `.generation_carryover_bot.<平台>.json`），裡面記�
 批次那一份）、任何一次叫醒（清它要叫醒的那幾支），以及 `start_webrunner.py --profile` 這類以
 參數指定的啟動，也會清掉它。
 
-指定非預設版本前，必須停止本專案所有平台的 bot、批次及其監督者：在跑的行程沿用它們
+指定非預設版本前，必須停止本專案所有平台的 bot、批次及其監督者（`py -3 wake_autostart.py --stop`
+會一次全部停掉，加 `--bot-only`／`--batch-only` 只停一側）：在跑的行程沿用它們
 啟動時的版本，叫醒時會被略過，只換一部分會讓 bot 與批次、平台與平台之間各用一套。不帶
 `--profile` 叫醒預設版本時，腳本只擋**明確**指定了別套的執行中行程（啟動參數或環境變數
 覆寫成別的版本）；`/config set` 改寫過 `batch_config.json`、或有人手改過
@@ -85,7 +86,7 @@ bot 監督者各一份 `.generation_carryover_bot.<平台>.json`），裡面記�
 在終端機直接執行 `py -3 wake_autostart.py`（不帶 `--profile`）時，會先列出版本並標出預設，
 輸入編號或名稱選擇，直接按 Enter 用預設，Ctrl+C 取消且不叫醒任何工作；選到的等同
 `--profile NAME`，同樣只管這一次。不是互動終端機（工作排程器、bot 的主機指令、管線）、
-`--presence-only`、只有一個 profile、設定檔讀不到，或本專案已有行程在執行時，腳本會跳過
+這次只叫醒只偵測狀態的 bot（`--presence-only` 而且沒有其他要叫醒的工作）、只有一個 profile、設定檔讀不到，或本專案已有行程在執行時，腳本會跳過
 選單。
 
 先叫醒 bot、晚點才開始產圖時，用 `--profile v4_5 --bot-only` 叫醒 bot，之後用 `/run` 或

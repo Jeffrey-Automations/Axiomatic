@@ -223,7 +223,7 @@ py -3 install_autostart.py --remove     # 移除
 
 要讓這一次叫醒的行程改用另一個產圖版本時，先執行
 `py -3 wake_autostart.py --list-profiles` 查看名稱。停止所有平台的 bot、批次及其監督者
-後，執行 `py -3 wake_autostart.py --profile v4_5`，即可用 v4_5 叫醒已註冊的工作，也能
+（`py -3 wake_autostart.py --stop` 會一次全部停掉，加 `--bot-only`／`--batch-only` 只停一側）後，執行 `py -3 wake_autostart.py --profile v4_5`，即可用 v4_5 叫醒已註冊的工作，也能
 搭配 `--bot-only` 或 `--batch-only`。這個選擇**只管這一次**：叫醒起來的行程從頭到尾用
 v4_5（含當機重生與 bot 用 `/run` 開始的批次），`generation_config.json` 不會被改寫，
 之後的登入、重新開機與不帶 `--profile` 的叫醒都回到 `active_profile` 的預設；監督者本身
@@ -242,7 +242,7 @@ py -3 wake_autostart.py --profile v4_5 --bot-only
 產圖，bot 開始的批次沿用 v4_5。bot 已經在跑時再執行 `--profile v4_5 --batch-only`，只有在
 確認監督批次的那個 bot 也用 v4_5、而且沒有其他本專案行程（含別的平台的 bot）在跑時才會只叫醒
 批次，否則照樣拒絕。若要改成其他版本，須再次停止所有平台 bot、
-批次及監督者。`--list-profiles` 與 `--profile` 不能同時使用。列出名稱成功只表示設定
+批次及監督者（`py -3 wake_autostart.py --stop`）。`--list-profiles` 與 `--profile` 不能同時使用。列出名稱成功只表示設定
 可列舉，不代表排程已註冊、提示詞已備妥或網站支援所有設定。
 
 ## 建置本文件（選用）
@@ -263,4 +263,4 @@ py -3 start_discord_bot.py --platform discord --presence-only
 py -3 wake_autostart.py --presence-only
 ```
 
-使用 `--presence-only` 只執行本機狀態偵測、bot 活動更新與本機 RPC。指令（`/3d` 除外，它只貼 3D 模型網址）、批次監督、排程與其他平台服務均不啟動。此模式只支援 Discord。註冊時會停用其他既有 Axiomatic 登入工作，包含批次，不會停止正在執行的程式。叫醒指令要求工作已註冊為此模式。直接執行 `start_discord_bot.py` 時省略旗標即可完整執行；再次以 `--install` 註冊會恢復設定中的登入工作。叫醒工作一律沿用註冊模式。
+使用 `--presence-only` 讓 Discord 的 bot 只執行本機狀態偵測、bot 活動更新與本機 RPC。這個行程不受理指令（`/3d` 除外，它只貼 3D 模型網址），也不做批次監督與排程，自己不產圖。此旗標只支援 Discord，也只說明 Discord 的 bot，不限制批次產圖：註冊時只寫進 Discord 那一筆 bot 工作，其他平台與批次照常註冊、照常啟用，所以登入後批次照常產圖。叫醒時先確認 Discord 工作已註冊為此模式，再依 `--bot-only`／`--batch-only` 叫醒對應的工作，預設全部叫醒；生成版本（`--profile` 或選單）只交給其他被叫醒的工作。只要平台 bot、不要批次就加 `--bot-only`；`--presence-only` 不能搭配 `--batch-only`。舊版註冊此模式時會停用其他登入工作，被停用的工作要再次以 `--install` 註冊才會恢復，叫醒時碰到會直接說明。直接執行 `start_discord_bot.py` 時省略旗標即可完整執行。

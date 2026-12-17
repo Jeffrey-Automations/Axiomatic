@@ -146,6 +146,9 @@ _KILLS_WHAT_IT_FINDS = {
     ("_supervisor.py", "other_launcher_pids"):
         "啟動器用它決定「有沒有別人在跑」，重複的那個會被收掉。自我排除做成"
         "`self_pid` 參數，因為呼叫端有時要排除的不是自己。",
+    ("wake_autostart.py", "_scan_project_processes"):
+        "兩個呼叫端：叫醒前確認專案是否執行中（唯讀），以及 `--stop` 的 `_processes_to_stop`"
+        "——掃到的會被 taskkill /F /T，所以自己與自己的轉接殼一定要排除。",
     ("discord_bot.py", "cmd_kill"):
         "`/proc kill` 的名稱比對，直接殺（`cmd_kill` 經 `asyncio.to_thread` 呼叫它）。",
 }
@@ -160,8 +163,6 @@ _READ_ONLY_SCANS = {
         "presence 用：比對 exe 名稱決定要顯示哪個遊戲，只讀不動手。",
     ("presence_probe.py", "probe_game_process"):
         "presence 用：同一族的次要比對，一樣只讀 exe 名稱。",
-    ("wake_autostart.py", "_profile_processes"):
-        "確認專案是否執行中，決定能否選擇生成 profile。",
     ("presence_probe.py", "list_running_processes"):
         "診斷讀取行程名稱，活動偵測另查父子關係和 Node 入口，皆唯讀。",
     ("_resource_report.py", "_psutil_rows"):
