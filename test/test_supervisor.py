@@ -2159,6 +2159,110 @@ def test_both_launchers_use_the_same_degraded_wording(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# `raise_own_priority`：登入工作以低一級優先權啟動時，把自己拉回來
+# ---------------------------------------------------------------------------
+
+_PRIORITY_CHILD = r"""
+import json, subprocess, sys
+import psutil
+import _supervisor as sup
+
+me = psutil.Process()
+if len(sys.argv) > 1:
+    mode = sys.argv[1]
+    me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    me.ionice(psutil.IOPRIO_LOW)
+    first = sup.raise_own_priority(above_normal=mode == "above")
+    raised = [int(me.nice()), int(me.ionice())]
+    again = sup.raise_own_priority(above_normal=mode == "above")
+    out = subprocess.run([sys.executable, "-c", "import psutil; p = psutil.Process(); "
+                          "print(int(p.nice()), int(p.ionice()))"],
+                         capture_output=True, text=True, encoding="utf-8", check=True,
+                         env={**__import__("os").environ, "PYTHONIOENCODING": "utf-8"})
+    me.nice(psutil.HIGH_PRIORITY_CLASS)
+    high = sup.raise_own_priority(above_normal=True)
+    print(json.dumps({"first": first, "raised": raised, "again": again, "high": high,
+                      "high_nice": int(me.nice()),
+                      "child": [int(x) for x in out.stdout.split()]}))
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="優先權類別是 Windows 的東西")
+@pytest.mark.parametrize("mode", ["normal", "above"])
+def test_a_low_priority_process_pulls_itself_and_its_children_back(mode):
+    """真的行程：低一級的 CPU 與 I/O 拉回來、第二次是 no-op、更高的不動，而且子行程是
+    Normal——AboveNormal 傳下去的話，批次與後端 CLI 就會跟使用者的桌面搶 CPU。"""
+    import json
+    import psutil
+    done = subprocess.run(
+        [sys.executable, "-c", _PRIORITY_CHILD, mode], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8",
+             "PYTHONPATH": os.path.join(REPO_ROOT, "axiomatic")})
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout)
+    normal_io = int(psutil.IOPRIO_NORMAL)
+    want = (psutil.ABOVE_NORMAL_PRIORITY_CLASS if mode == "above"
+            else psutil.NORMAL_PRIORITY_CLASS)
+    assert seen["raised"] == [int(want), normal_io]
+    assert [item.split()[0] for item in seen["first"]][:2] == ["cpu", "io"]
+    assert seen["again"] == []
+    assert seen["child"] == [int(psutil.NORMAL_PRIORITY_CLASS), normal_io]
+    assert seen["high"] == [] and seen["high_nice"] == int(psutil.HIGH_PRIORITY_CLASS)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="優先權類別是 Windows 的東西")
+def test_a_failed_priority_step_does_not_stop_the_others(monkeypatch, capsys):
+    """三項各自獨立，而且永不 raise：拿不到優先權不該讓監督者或 bot 起不來。"""
+    import types
+    import _supervisor as sup
+    calls = []
+
+    class _Process:
+        def nice(self, value=None):
+            if value is not None:
+                raise PermissionError("denied")
+            return 1
+
+        def ionice(self, value=None):
+            if value is not None:
+                calls.append(value)
+            return 1
+
+    monkeypatch.setitem(sys.modules, "psutil", types.SimpleNamespace(
+        Process=_Process, IDLE_PRIORITY_CLASS=0, BELOW_NORMAL_PRIORITY_CLASS=1,
+        NORMAL_PRIORITY_CLASS=2, ABOVE_NORMAL_PRIORITY_CLASS=3, IOPRIO_NORMAL=2))
+    monkeypatch.setattr(sup, "_raise_own_memory_priority", lambda: "2→5")
+    assert sup.raise_own_priority() == ["io 1→2", "memory 2→5"]
+    assert calls == [2]
+    assert "cannot raise cpu" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "nt", reason="優先權類別是 Windows 的東西")
+def test_priority_without_psutil_still_restores_memory(monkeypatch):
+    import _supervisor as sup
+    monkeypatch.setattr(sup, "_raise_own_memory_priority", lambda: "2→5")
+    with _NoModule("psutil"):
+        assert sup.raise_own_priority() == ["memory 2→5"]
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
+def test_both_launchers_raise_their_priority_before_the_first_spawn(launcher):
+    """子行程繼承的是 spawn 那一刻的優先權，晚一步就整串都是低的。"""
+    with open(os.path.join(REPO_ROOT, launcher), encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    main_def = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+    first = {}
+    for node in ast.walk(main_def):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            first[node.func.id] = min(node.lineno, first.get(node.func.id, node.lineno))
+    spawn = [first[name] for name in ("stream_child", "_supervise") if name in first]
+    assert spawn, f"{launcher} 的 main() 裡找不到 spawn 的地方，這支守門要跟著改"
+    assert first.get("raise_own_priority", 10 ** 9) < min(spawn)
+
+
+# ---------------------------------------------------------------------------
 # `other_launcher_pids`: a diagnostic **must never** crash the launcher
 # ---------------------------------------------------------------------------
 

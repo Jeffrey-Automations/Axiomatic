@@ -170,6 +170,7 @@ from _supervisor import (
     RC_QUEUE_REORDERED,
     log_retention_sec,
     prune_log_by_age,
+    raise_own_priority,
     start_log_pump,
     RC_ALREADY_RUNNING,
     RC_SETUP_INCOMPLETE,
@@ -25663,7 +25664,8 @@ def _start_supervised_task(coro, label: str):
 # 平台的 gateway 醒來後也會重連（`on_resumed`／`on_ready` 會各自再做一次），但睡得短的
 # 時候 gateway 可能根本沒斷，所以這裡自己量：每 `_WAKE_TICK_SEC` 秒醒一次，實際經過的
 # 時間比預期多出 `DOROSSI_SUSPEND_GAP_SEC` 以上就算睡過（兩個時鐘取大的，見
-# `dorossi_elapsed_with_gap`）。Windows 的休眠通知要多一個視窗或回呼執行緒，沒有新相依
+# `dorossi_elapsed_with_gap`）。**量到的是「這個行程停了多久」，不是「主機睡了多久」**：
+# 主機醒著、只是 bot 分不到 CPU 時一樣會到這裡，所以 log 兩種都寫。Windows 的休眠通知要多一個視窗或回呼執行緒，沒有新相依
 # 做不乾淨；量間隔對兩種時鐘行為都成立，所以只用這一個。
 _WAKE_TICK_SEC = 5.0
 _wake_watch_task: asyncio.Task | None = None
@@ -25684,8 +25686,8 @@ async def _dorossi_wake_watch_loop() -> None:
 def _dorossi_on_wake(slept: float) -> None:
     """主機剛醒來（睡了大約 `slept` 秒）。同步、永不 raise。"""
     try:
-        print(f"[dorossi] host woke up after ~{slept:.0f}s; resuming interrupted "
-              "work", file=sys.stderr)
+        print(f"[dorossi] stalled for ~{slept:.0f}s (host asleep, or no CPU for this "
+              "process); resuming interrupted work", file=sys.stderr)
         dorossi_note_suspend(slept)
         _dorossi_event("host_wake", slept=round(slept))
         _schedule_coro(_dorossi_resume_scan(), label="dorossi-autoresume-wake")
@@ -29934,6 +29936,12 @@ def main(argv: list[str] | None = None) -> int:
         if not _PRESENCE_ONLY:
             lock.release()
             return RC_LOCK_UNAVAILABLE
+
+    # 事件迴圈分不到 CPU 就會斷線（`_supervisor.raise_own_priority`）。在起任何執行緒與
+    # 子行程之前做。
+    raised = raise_own_priority(above_normal=True)
+    if raised:
+        print(f"main: raised own priority: {', '.join(raised)}", file=sys.stderr)
 
     published = False
     try:

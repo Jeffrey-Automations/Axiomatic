@@ -115,7 +115,10 @@ def test_direct_bot_mode_skips_desktop_cleanup(monkeypatch):
                  "_claim_batch_supervision", "check_setup"):
         monkeypatch.setattr(b, name, Mock())
     monkeypatch.setattr(b, "read_token", lambda path: "test-token")
-    run = Mock()
+    order = []
+    monkeypatch.setattr(b, "raise_own_priority",
+                        lambda **kw: order.append(("priority", kw)) or [])
+    run = Mock(side_effect=lambda _token: order.append(("run", None)))
     monkeypatch.setattr(b, "client", SimpleNamespace(run=run))
     cleanup = Mock(side_effect=AssertionError("desktop cleanup"))
     monkeypatch.setattr(b, "_gui", SimpleNamespace(
@@ -123,6 +126,8 @@ def test_direct_bot_mode_skips_desktop_cleanup(monkeypatch):
     assert b.main(["--presence-only"]) == 0
     assert b._PRESENCE_ONLY
     run.assert_called_once_with("test-token")
+    # 事件迴圈起來之前就要拿到 CPU。
+    assert order == [("priority", {"above_normal": True}), ("run", None)]
     cleanup.assert_not_called()
     lock.release.assert_called_once()
 
@@ -144,6 +149,7 @@ def test_launcher_restarts_keep_selected_mode(monkeypatch, tmp_path, flags):
     monkeypatch.setattr(launcher, "acquire_single_instance_lock", lambda path: lock)
     monkeypatch.setattr(launcher, "python_command", lambda: ["python"])
     monkeypatch.setattr(launcher, "apply_generation_selection", Mock())
+    monkeypatch.setattr(launcher, "raise_own_priority", lambda **_kw: [])
     monkeypatch.setattr(launcher, "stream_child", child)
     monkeypatch.setattr(launcher, "time", SimpleNamespace(
         monotonic=lambda: 0, sleep=lambda delay: None))

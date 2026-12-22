@@ -992,6 +992,7 @@ def _bot_main(monkeypatch, *, lock, batch_lock):
         during.append(sup.read_bot_generation())
         return True
     monkeypatch.setattr(bot, "client", _Client())
+    monkeypatch.setattr(bot, "raise_own_priority", lambda **_kw: [])
     monkeypatch.setattr(bot, "_run_transport_only", transport_only)
     return bot, during
 

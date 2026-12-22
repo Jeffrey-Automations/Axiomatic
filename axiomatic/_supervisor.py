@@ -370,6 +370,98 @@ def acquire_single_instance_lock(path) -> InstanceLock | None:
     return InstanceLock(fd, path)
 
 
+# ---- Process priority ---------------------------------------------------------
+#
+# Task Scheduler's default priority, 7, lowers three things at once: the CPU class
+# (`BELOW_NORMAL_PRIORITY_CLASS`), the I/O priority (low) and the memory priority (2, normal
+# is 5). Children inherit all three, so a bot started at logon ran its whole tree that way.
+# On a saturated host a below-normal thread gets almost no time: measured side by side, an
+# asyncio loop's median delay was 17 s and its worst 51 s (Normal: 0.05 / 0.65 s,
+# AboveNormal: 0.009 / 0.055 s), so the platform heartbeat kept failing.
+# `install_autostart.py` now registers 4; this fixes tasks that are **already registered**.
+_MEMORY_PRIORITY_NORMAL = 5
+_PROCESS_MEMORY_PRIORITY = 0        # PROCESS_INFORMATION_CLASS.ProcessMemoryPriority
+
+
+def _raise_own_memory_priority() -> str | None:
+    """本行程的記憶體優先權低於正常時拉回正常，回「2→5」；本來就正常回 None。"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    for name in ("GetProcessInformation", "SetProcessInformation"):
+        func = getattr(kernel32, name)
+        func.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        func.restype = wintypes.BOOL
+    me = kernel32.GetCurrentProcess()
+    value = wintypes.ULONG(0)
+    size = ctypes.sizeof(value)
+    if not kernel32.GetProcessInformation(me, _PROCESS_MEMORY_PRIORITY,
+                                          ctypes.byref(value), size):
+        raise ctypes.WinError(ctypes.get_last_error())
+    before = value.value
+    if before >= _MEMORY_PRIORITY_NORMAL:
+        return None
+    value.value = _MEMORY_PRIORITY_NORMAL
+    if not kernel32.SetProcessInformation(me, _PROCESS_MEMORY_PRIORITY,
+                                          ctypes.byref(value), size):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return f"{before}→{_MEMORY_PRIORITY_NORMAL}"
+
+
+def raise_own_priority(*, above_normal: bool = False) -> list[str]:
+    """把本行程的 CPU／I/O／記憶體優先權拉回正常，回傳改了哪幾項（給 log 用）。
+
+    `above_normal=True` 是給 bot 的：它的事件迴圈用的 CPU 很少（三天約一小時），但一次
+    分不到時間片就會斷線。AboveNormal **不會**傳給子行程（Windows 只繼承比 Normal 低的
+    那兩級），所以後端 CLI 與批次拿到的是 Normal。**要在 spawn 任何子行程之前呼叫**。
+
+    只升不降：使用者自己調高的不動。三項各自獨立，任何一項失敗只印一行、照樣往下跑——
+    拿不到優先權不該讓監督者或 bot 起不來。非 Windows 是 no-op。
+    """
+    if os.name != "nt":
+        return []
+    changed = []
+
+    def _cpu() -> str | None:
+        ladder = (psutil.IDLE_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS,
+                  psutil.NORMAL_PRIORITY_CLASS, psutil.ABOVE_NORMAL_PRIORITY_CLASS)
+        target = ladder[3 if above_normal else 2]
+        now = me.nice()
+        if now not in ladder or ladder.index(now) >= ladder.index(target):
+            return None
+        me.nice(target)
+        return f"{ladder.index(now)}→{ladder.index(target)}"
+
+    def _io() -> str | None:
+        now = int(me.ionice())
+        if now >= int(psutil.IOPRIO_NORMAL):
+            return None
+        me.ionice(psutil.IOPRIO_NORMAL)
+        return f"{now}→{int(psutil.IOPRIO_NORMAL)}"
+
+    try:
+        import psutil
+        me = psutil.Process()
+    except Exception as error:  # pylint: disable=broad-except
+        print(f"priority: psutil unavailable ({error!r}); CPU and I/O left as is",
+              file=sys.stderr)
+        steps = (("memory", _raise_own_memory_priority),)
+    else:
+        steps = (("cpu", _cpu), ("io", _io), ("memory", _raise_own_memory_priority))
+    for label, step in steps:
+        try:
+            result = step()
+        except Exception as error:  # pylint: disable=broad-except
+            print(f"priority: cannot raise {label} ({error!r})", file=sys.stderr)
+            continue
+        if result:
+            changed.append(f"{label} {result}")
+    return changed
+
+
 def other_launcher_pids(script_name: str, *, self_pid: int | None = None,
                         procs=None, also_contains: str | None = None
                         ) -> list[int]:

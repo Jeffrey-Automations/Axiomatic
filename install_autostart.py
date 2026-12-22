@@ -145,6 +145,9 @@ def _task_xml(script: str, user: str, extra: list[str] | None = None) -> str:
     * `LogonType` = `InteractiveToken`：跑在使用者自己的桌面 session，Chrome 才
       開得起來。
     * `RunLevel` = `LeastPrivilege`：不需要系統管理員權限，也不該要。
+    * `Priority` = `4`。**預設是 7**，那一級不只 CPU 低一級，I/O 與記憶體優先權也一起
+      降，而且子行程全部繼承；主機忙的時候 bot 的事件迴圈一卡就是幾十秒，連線一直斷。
+      4～6 都是一般的 CPU 優先權，但只有 4 的記憶體優先權也是正常值（5 → 4、6 → 3）。
     """
     cmd = python_command()
     exe = cmd[0]
@@ -186,7 +189,7 @@ def _task_xml(script: str, user: str, extra: list[str] | None = None) -> str:
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>4</Priority>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
       <Count>3</Count>

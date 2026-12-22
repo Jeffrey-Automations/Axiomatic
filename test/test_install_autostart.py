@@ -66,6 +66,12 @@ def test_the_task_runs_in_an_interactive_desktop_session(xml_root):
         "不是登入觸發——開機觸發沒有互動桌面，Chrome 起不來。")
 
 
+def test_the_task_does_not_run_below_normal_priority(xml_root):
+    """排程器的預設是 7：CPU 低一級、I/O 低、記憶體優先權 2，而且子行程全部繼承。
+    主機一忙，bot 的事件迴圈一卡就是幾十秒，連線一直斷。只有 4 三項都正常。"""
+    assert _text(xml_root, "t:Settings/t:Priority") == "4"
+
+
 def test_the_scheduler_does_not_start_a_second_copy(xml_root):
     """啟動器的單一實例鎖是第二道防線，不是唯一那道。"""
     assert _text(xml_root, "t:Settings/t:MultipleInstancesPolicy") == "IgnoreNew"

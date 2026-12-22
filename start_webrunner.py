@@ -105,6 +105,7 @@ from axiomatic._supervisor import (
     log_retention_sec,
     other_launcher_pids,
     prune_log_by_age,
+    raise_own_priority,
     restart_backoff,
     say,
     stream_child,
@@ -415,6 +416,11 @@ def main() -> int:
             # 兩支啟動器的措辭刻意一致。
             say(log, "supervisor: 注意——這台機器上的單一實例保護沒有生效，"
                      "這次不會擋掉重複啟動，請自己確認只開了一個。")
+
+        # 舊的登入工作是以低一級優先權註冊的，子行程會整串繼承；在第一次 spawn 之前拉回來。
+        raised = raise_own_priority()
+        if raised:
+            say(log, f"supervisor: raised own priority: {', '.join(raised)}")
 
         # 這一次用哪一套生成設定：只在啟動時讀**一次**（拿到鎖之後），之後每一輪重生的批次
         # 都繼承同一個環境變數（`stream_child` 每次 spawn 都從 `os.environ` 複製）。沒有
